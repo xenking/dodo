@@ -1432,6 +1432,16 @@ export class CodingAgent extends CodingAgentBase {
   private async failInterruptedInlinePrompt(): Promise<void> {
     const promptId = this.control.readActivePromptId();
     if (!promptId || this.readPromptFiberId(promptId) || this.hasFiberForPrompt(promptId)) return;
+    // A scheduled occurrence whose start was recorded but whose fiber was
+    // not spawned yet: everything it needs is stored, so finish the start.
+    if (Array.from(this.ctx.storage.sql.exec("SELECT 1 FROM cron_occurrences WHERE prompt_id = ? AND outcome = 'started'", promptId)).length > 0) {
+      try {
+        await this.finishCronStart(promptId);
+        return;
+      } catch (error) {
+        log("warn", "could not finish an interrupted scheduled start", { sessionId: this.sessionId(), promptId, error: String(error) });
+      }
+    }
     log("warn", "failing an inline prompt interrupted by a restart", { sessionId: this.sessionId(), promptId });
     try {
       await this.finishPrompt(promptId, { error: "Interrupted: the session restarted while this prompt was running", status: "failed" });
@@ -3206,7 +3216,11 @@ export class CodingAgent extends CodingAgentBase {
       log("info", "cron: occurrence already decided", { jobId, time, decidedTime: prior.occurrence_time, outcome: prior.outcome });
       return;
     }
-    const promptId = prior.prompt_id;
+    await this.finishCronStart(prior.prompt_id);
+  }
+
+  /** Spawn the fiber of a recorded scheduled start, if it is still the active prompt and has none. */
+  private async finishCronStart(promptId: string): Promise<void> {
     const row = Array.from(this.ctx.storage.sql.exec<{ content: string; status: string; author_email: string | null }>(
       "SELECT content, status, author_email FROM prompts WHERE id = ?", promptId,
     ))[0];
