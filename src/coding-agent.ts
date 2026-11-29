@@ -67,6 +67,8 @@ const CONFIG_REFRESH_PENDING = "config_refresh_pending";
 const OWNER_MODEL_KEY = "owner_default_model";
 /** Routes that run the model on the owner's config and bill: refused (409) on a session with no stored owner. */
 const OWNER_REQUIRED_PATHS = new Set(["/message", "/prompt", "/generate", "/edit-image"]);
+/** How long a scheduled occurrence's run key is kept (longer than any scheduler retry or alarm overlap). */
+const CRON_RUN_RETENTION_SECONDS = 7 * 24 * 60 * 60;
 /** While a person is needed, poke the browser this often (Browser Run idle keep_alive is 180 s). */
 const BROWSER_WARM_INTERVAL_SECONDS = 120;
 /** ~20 minutes of keeping the browser alive for a handoff. */
@@ -2225,6 +2227,14 @@ export class CodingAgent extends CodingAgentBase {
       )
     `);
 
+    // One row per scheduled occurrence that started its prompt (runCronPrompt).
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS cron_runs (
+        run_key TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL
+      )
+    `);
+
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS prompt_queue (
         id TEXT PRIMARY KEY,
@@ -3142,7 +3152,22 @@ export class CodingAgent extends CodingAgentBase {
     });
   }
 
-  async runCronPrompt(payload: { description: string; prompt: string }, schedule?: { type?: string }): Promise<void> {
+  async runCronPrompt(payload: { description: string; prompt: string }, schedule?: { id?: string; time?: number; type?: string }): Promise<void> {
+    const oneOff = schedule?.type === "delayed" || schedule?.type === "scheduled";
+    // Run each scheduled occurrence once. The scheduler calls a callback that
+    // threw again (up to 3 attempts) and overlapping alarm() calls can deliver
+    // one job twice. The claim is synchronous, so a concurrent delivery sees
+    // it; it is released only when the prompt did not start.
+    const runKey = !schedule?.id ? null : oneOff ? schedule.id : schedule.time ? `${schedule.id}@${schedule.time}` : null;
+    if (runKey) {
+      const now = nowEpoch();
+      this.ctx.storage.sql.exec("DELETE FROM cron_runs WHERE created_at < ?", now - CRON_RUN_RETENTION_SECONDS);
+      const claimed = Array.from(this.ctx.storage.sql.exec("INSERT INTO cron_runs (run_key, created_at) VALUES (?, ?) ON CONFLICT(run_key) DO NOTHING RETURNING run_key", runKey, now)).length > 0;
+      if (!claimed) {
+        log("info", "cron: occurrence already ran", { runKey });
+        return;
+      }
+    }
     // Pre-derive title from description when no title is set yet — cron
     // is invoked from a schedule callback, not a user, so we want the
     // schedule's description in the UI rather than a content-derived snippet.
@@ -3152,8 +3177,12 @@ export class CodingAgent extends CodingAgentBase {
     // A one-off job (delayed / at a date) that comes due while another prompt
     // runs is queued: skipping it would lose it for good. Recurring jobs
     // (cron / interval) still skip a busy tick so they don't pile up.
-    const oneOff = schedule?.type === "delayed" || schedule?.type === "scheduled";
-    await this.sessionLifecycle.start({ source: "cron", content: payload.prompt, ...(oneOff ? { onBusy: "queue" as const } : {}) });
+    try {
+      await this.sessionLifecycle.start({ source: "cron", content: payload.prompt, ...(oneOff ? { onBusy: "queue" as const } : {}) });
+    } catch (error) {
+      if (runKey) this.ctx.storage.sql.exec("DELETE FROM cron_runs WHERE run_key = ?", runKey);
+      throw error;
+    }
   }
 
   private listCronJobs(): CronJobRecord[] {

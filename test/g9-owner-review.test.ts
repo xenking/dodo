@@ -491,14 +491,15 @@ describe("cron run twice (item 4)", () => {
     expect((await prompts(id)).length).toBe(1);
     expect(((await (await as(ALICE, "GET", `/session/${id}/cron`)).json()) as { jobs: unknown[] }).jobs).toEqual([]);
   });
-  it("runCronPrompt has no job-id dedupe: two deliveries of the same one-shot payload make two prompts", async () => {
+  it("runCronPrompt dedupes by job id: two deliveries of the same one-shot job make one prompt", async () => {
     const id = await newSession({ bind: true });
     await runInDurableObject(agentStub(id), async (a) => {
-      const agent = a as unknown as { runCronPrompt(p: { description: string; prompt: string }, s?: { type?: string }): Promise<void> };
+      const agent = a as unknown as { runCronPrompt(p: { description: string; prompt: string }, s?: { id?: string; time?: number; type?: string }): Promise<void> };
       const payload = { description: "dup", prompt: "dup" };
-      await Promise.all([agent.runCronPrompt(payload, { type: "delayed" }), agent.runCronPrompt(payload, { type: "delayed" })]);
+      const job = { id: "g9-job", time: 1_800_000_000, type: "delayed" };
+      await Promise.all([agent.runCronPrompt(payload, job), agent.runCronPrompt(payload, job)]);
     });
-    await vi.waitFor(async () => { const p = await prompts(id); expect(p.length).toBe(2); expect(p.every((x) => x.status === "completed")).toBe(true); }, { timeout: 20000, interval: 100 });
+    await vi.waitFor(async () => { const p = await prompts(id); expect(p.length).toBe(1); expect(p.every((x) => x.status === "completed")).toBe(true); }, { timeout: 20000, interval: 100 });
   });
   it("recurring (interval) job: a second concurrent delivery while the first prompt runs is skipped, not queued", async () => {
     const id = await newSession({ bind: true });
