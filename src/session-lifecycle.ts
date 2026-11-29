@@ -155,6 +155,7 @@ export const SOURCE_POLICIES: Record<PromptSource, SourcePolicy> = {
 
 export interface StartIntent {
   source: PromptSource;
+  queuedPromptId?: string;
   content: string;
   authorEmail?: string | null;
   /** Optional image attachments (user-prompt only today). */
@@ -401,7 +402,7 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps): SessionLifec
       }
     }
 
-    const promptId = uuid();
+    const promptId = intent.queuedPromptId ?? uuid();
     const title = deriveTitle(intent.content, intent, current);
     const { fiberId } = await spawnPrompt(promptId, intent, policy, title);
     return { kind: "started", promptId, fiberId, title };
@@ -494,6 +495,7 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps): SessionLifec
         deps.prompts.emitQueueUpdate();
         const result = await start({
           source: "queue",
+          queuedPromptId: dequeued.promptId,
           content: dequeued.content,
           authorEmail: dequeued.authorEmail,
         });

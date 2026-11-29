@@ -1433,7 +1433,7 @@ export class CodingAgent extends CodingAgentBase {
     const authorEmail = next.author_email ? String(next.author_email) : null;
     this.ctx.storage.sql.exec("DELETE FROM prompt_queue WHERE id = ?", queuedId);
     this.emitEvent({ data: this.readQueueState(), type: "queue_update" });
-    await this.sessionLifecycle.start({ source: "queue", content, authorEmail });
+    await this.sessionLifecycle.start({ source: "queue", queuedPromptId: queuedId, content, authorEmail });
   }
 
   async onRequest(request: Request): Promise<Response> {

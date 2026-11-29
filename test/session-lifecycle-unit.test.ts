@@ -191,10 +191,11 @@ describe("SessionLifecycle.start", () => {
     await h.lifecycle.start({ source: "user", content: "first", authorEmail: "u@x" });
     await h.lifecycle.start({ source: "cron", content: "one-off", onBusy: "queue" });
     await h.lifecycle.start({ source: "user", content: "second", authorEmail: "u@x" });
+    const queuedIds = h.promptQueue.map((q) => q.promptId);
     expect(h.promptQueue.map((q) => q.authorEmail)).toEqual(["cron", "u@x"]);
     await h.lifecycle.finish("p-1", { kind: "completed" });
-    await h.lifecycle.finish("p-2", { kind: "completed" });
-    expect(starts).toEqual([["p-1", "user", "u@x"], ["p-2", "queue", "cron"], ["p-3", "queue", "u@x"]]);
+    await h.lifecycle.finish(queuedIds[0]!, { kind: "completed" });
+    expect(starts).toEqual([["p-1", "user", "u@x"], [queuedIds[0], "queue", "cron"], [queuedIds[1], "queue", "u@x"]]);
     expect(starts.map(([, src, a]) => isPersonPrompt(src as never, a))).toEqual([true, false, true]);
   });
 
@@ -273,12 +274,12 @@ describe("SessionLifecycle.finish", () => {
     // Start initial user prompt
     await h.lifecycle.start({ source: "user", content: "first" });
     // Queue another user prompt while p-1 is running
-    await h.lifecycle.start({ source: "user", content: "second" });
+    const queued = await h.lifecycle.start({ source: "user", content: "second" });
+    expect(queued.kind).toBe("queued");
+    if (queued.kind !== "queued") throw new Error("Expected a queued prompt");
     expect(h.promptQueue).toHaveLength(1);
-    // Finish p-1 completed: should dequeue p-2 (NOT auto-continue)
     await h.lifecycle.finish("p-1", { kind: "completed" });
-    // After dequeue, the queued prompt got a new id from uuidSeq
-    expect(h.kv.read("active_prompt_id")).toBe("p-2");
+    expect(h.kv.read("active_prompt_id")).toBe(queued.promptId);
     expect(h.kv.read("status")).toBe("running");
     expect(h.promptQueue).toHaveLength(0);
     // Goal turns NOT incremented because auto-continue did not fire
