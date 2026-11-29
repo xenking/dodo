@@ -320,7 +320,7 @@ describe("git author", () => {
 });
 
 describe("cron", () => {
-  it("rw guest creates a cron on alice's session: 201, stored owner stays alice; ro guest and stranger 403; admin observed", async () => {
+  it("rw guest and platform admin create a cron on alice's session: 201, stored owner stays alice; ro guest and stranger 403", async () => {
     const id = await newSession({ bind: true });
     const body = { type: "delayed", delayInSeconds: 86400, description: "g9", prompt: "g9" };
     const r = await as(BOB, "POST", `/session/${id}/cron`, body, { "x-owner-email": BOB });
@@ -330,10 +330,12 @@ describe("cron", () => {
     expect((await as(MALLORY, "POST", `/session/${id}/cron`, body)).status).toBe(403);
     const adm = await as(ADMIN, "POST", `/session/${id}/cron`, body);
     console.log("ADMIN_CRON_STATUS " + adm.status + " " + (await adm.text()).slice(0, 100));
+    expect(adm.status).toBe(201);
+    expect(await storedOwner(id)).toBe(ALICE);
     const own = await as(ALICE, "POST", `/session/${id}/cron`, body);
     expect(own.status).toBe(201);
     const list = (await (await as(ALICE, "GET", `/session/${id}/cron`)).json()) as { jobs: Array<{ id: string }> };
-    expect(list.jobs.length).toBeGreaterThanOrEqual(2);
+    expect(list.jobs.length).toBeGreaterThanOrEqual(3);
     for (const j of list.jobs) expect((await as(ALICE, "DELETE", `/session/${id}/cron/${j.id}`)).status).toBeLessThan(300);
   });
 });
@@ -513,8 +515,8 @@ describe("cron run twice (item 4)", () => {
   });
 });
 
-describe("model override is owner-only (x-author-email vs stored owner)", () => {
-  it("owner 200, rw guest 403, platform admin 403, spoofed x-author-email ignored", async () => {
+describe("model override: owner and platform admin only (x-author-email vs stored owner)", () => {
+  it("owner 200, rw guest 403, platform admin 200, spoofed x-author-email ignored", async () => {
     const id = await newSession({ bind: true });
     const body = { model: "@cf/test/model-x" };
     const owner = await as(ALICE, "PUT", `/session/${id}/model-override`, body);
@@ -524,7 +526,8 @@ describe("model override is owner-only (x-author-email vs stored owner)", () => 
     expect(guest.status).toBe(403);
     const adm = await as(ADMIN, "PUT", `/session/${id}/model-override`, body, { "x-author-email": ALICE });
     console.log("MODEL_OVERRIDE admin " + adm.status);
-    expect(adm.status).toBe(403);
+    expect(adm.status).toBe(200);
+    expect(await storedOwner(id)).toBe(ALICE);
   });
 });
 

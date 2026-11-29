@@ -2830,7 +2830,7 @@ export class CodingAgent extends CodingAgentBase {
   private async handleCreateCron(request: Request): Promise<Response> {
     const body = cronCreateSchema.parse(await request.json());
     const ownerEmail = this.readMetadata("owner_email");
-    if (!ownerEmail) return Response.json({ error: "Session owner required" }, { status: 403 });
+    if (!ownerEmail) return Response.json({ error: "Session has no owner: it was registered before owners were bound at creation" }, { status: 409 });
     this.ensureMetadata(this.requireSessionId(request));
     return Response.json(await this.createCronJob(body), { status: 201 });
   }
@@ -6699,15 +6699,15 @@ export class CodingAgent extends CodingAgentBase {
 
   /**
    * Store the per-session model override from a prompt body. Only the session
-   * owner may set it: a guest with write access must not be able to move the
-   * owner's session (and bill) to another model. Returns a 403 response when
-   * refused, otherwise null.
+   * owner or a platform admin may set it: a guest with write access must not
+   * be able to move the owner's session (and bill) to another model. Returns a
+   * 403 response when refused, otherwise null.
    */
   private applyModelOverride(input: { model?: string; exploreModel?: string; taskModel?: string }, authorEmail: string | null): Response | null {
     const patch = modelOverridePatch(input);
     if (Object.keys(patch).length === 0) return null;
     const owner = this.readMetadata("owner_email");
-    if (authorEmail && owner && authorEmail.toLowerCase() !== owner.toLowerCase()) {
+    if (authorEmail && owner && authorEmail.toLowerCase() !== owner.toLowerCase() && !isAdmin(authorEmail, this.env)) {
       return Response.json({ error: "Only the session owner can change the session's model" }, { status: 403 });
     }
     this.modelOverride.apply(patch);

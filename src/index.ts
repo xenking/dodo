@@ -67,16 +67,10 @@ function proxyRequest(url: string, request: Request, headers: Headers): Request 
   return new Request(url, init);
 }
 
-async function proxyToAgent(request: Request, env: Env, sessionId: string, path: string, extraHeaders?: HeadersInit, ownerEmail?: string): Promise<Response> {
+async function proxyToAgent(request: Request, env: Env, sessionId: string, path: string, extraHeaders?: HeadersInit): Promise<Response> {
   const agent = await getAgentByName(env.CODING_AGENT as never, sessionId);
   const headers = new Headers(request.headers);
   headers.set("x-dodo-session-id", sessionId);
-
-  // Trusted owner only (the resolved session owner or an internal caller's
-  // stored owner). The DO binds it once and never replaces a stored owner.
-  if (ownerEmail) {
-    headers.set("x-owner-email", ownerEmail);
-  }
 
   if (extraHeaders) {
     new Headers(extraHeaders).forEach((value, key) => {
@@ -2738,9 +2732,7 @@ app.delete("/session/:id/browser/live", async (c) => {
 app.post("/session/:id/cron", async (c) => {
   const denied = requirePermission(c, "write");
   if (denied) return denied;
-  const ownerEmail = c.get("sessionOwnerEmail");
-  if (!ownerEmail) return c.json({ error: "Session owner required" }, 403);
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/cron", undefined, ownerEmail);
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/cron");
 });
 
 app.delete("/session/:id/cron/:cronId", async (c) => {
