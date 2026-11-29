@@ -168,6 +168,12 @@ function agentGatewayHeaders(config: AppConfig): Record<string, string> {
  */
 type SessionPermissionResult = { permission: PermissionLevel; ownerEmail: string } | null;
 
+/** The owner the session agent stored at creation, or "" for a session registered before owners were bound. */
+async function storedSessionOwner(env: Env, sessionId: string): Promise<string> {
+  const agent = (await getAgentByName(env.CODING_AGENT as never, sessionId)) as unknown as { storedOwner(): Promise<string | null> };
+  return (await agent.storedOwner()) ?? "";
+}
+
 async function resolveSessionPermission(
   env: Env,
   email: string,
@@ -179,16 +185,23 @@ async function resolveSessionPermission(
   const ownerCheck = await ownerStub.fetch(`https://user-control/sessions/${encodeURIComponent(sessionId)}/check`);
   if (ownerCheck.ok) return { permission: "admin", ownerEmail: email };
 
-  // Platform admin gets admin
-  // The owner is not known here: the admin is not the owner.
-  if (isAdmin(email, env)) return { permission: "admin", ownerEmail: "" };
+  // Anyone else acts on the owner the agent stored at creation. A grant row
+  // or a share cookie also carries an owner, but only as a copy.
+  const permission = await resolveGuestPermission(env, email, sessionId, request);
+  if (!permission) return null;
+  return { permission, ownerEmail: await storedSessionOwner(env, sessionId) };
+}
 
-  // Check SharedIndex for granted permission (includes ownerEmail)
+async function resolveGuestPermission(env: Env, email: string, sessionId: string, request: Request): Promise<PermissionLevel | null> {
+  // Platform admin gets admin
+  if (isAdmin(email, env)) return "admin";
+
+  // Check SharedIndex for granted permission
   const permRes = await proxyToSharedIndex(env, `/permissions/${encodeURIComponent(sessionId)}/${encodeURIComponent(email)}`);
   if (permRes.ok) {
-    const perm = (await permRes.json()) as { permission: string; ownerEmail?: string };
-    if (perm.permission === "readwrite") return { permission: "write", ownerEmail: perm.ownerEmail ?? "" };
-    if (perm.permission === "readonly") return { permission: "readonly", ownerEmail: perm.ownerEmail ?? "" };
+    const perm = (await permRes.json()) as { permission: string };
+    if (perm.permission === "readwrite") return "write";
+    if (perm.permission === "readonly") return "readonly";
   }
 
   // Check share cookie
@@ -202,11 +215,10 @@ async function resolveSessionPermission(
         const payload = await verifyCookie(signedValue, cookieSecret);
         if (payload) {
           try {
-            const parsed = JSON.parse(payload) as { sessionId?: string; permission?: string; ownerEmail?: string; expiresAt?: string };
+            const parsed = JSON.parse(payload) as { sessionId?: string; permission?: string; expiresAt?: string };
             if (parsed.sessionId === sessionId) {
               if (parsed.expiresAt && new Date(parsed.expiresAt) <= new Date()) continue;
-              const perm: PermissionLevel = parsed.permission === "readwrite" ? "write" : "readonly";
-              return { permission: perm, ownerEmail: parsed.ownerEmail ?? "" };
+              return parsed.permission === "readwrite" ? "write" : "readonly";
             }
           } catch { /* invalid cookie payload */ }
         }
@@ -2071,8 +2083,7 @@ app.post("/api/scheduled-sessions", async (c) => {
   // shared session would create a schedule that fails every fire with
   // source_session_missing. If the source is later deleted, the fire will
   // fail and the schedule will eventually stall. (The DO re-checks
-  // ownership, which also covers platform admins: resolveSessionPermission
-  // reports them as owner of any session.)
+  // ownership; a platform admin resolves to the stored owner, not itself.)
   if (parsed.source === "fork") {
     const sourceSessionId = typeof parsed.sourceSessionId === "string" ? parsed.sourceSessionId : "";
     if (!sourceSessionId) {
@@ -2263,18 +2274,12 @@ app.get("/session", async (c) => {
 // ─── Session ownership + permission middleware ───
 
 /**
- * Put the session identity on the request every session route forwards.
- * The caller is the author. The owner comes only from
- * resolveSessionPermission (the caller's own UserControl entry, the owner's
- * grant, or the signed share cookie), never from the caller, so a guest
- * can't become the owner. An unknown owner (a platform admin on someone
- * else's session) sends none: the DO keeps its stored owner.
+ * Put the caller on the request every session route forwards, as the
+ * author. The owner is never sent: the agent stored it at creation.
  */
-function setSessionIdentity(c: { req: { raw: Request }; get(key: "userEmail" | "sessionOwnerEmail"): string }): void {
+function setSessionIdentity(c: { req: { raw: Request }; get(key: "userEmail"): string }): void {
   const headers = new Headers(c.req.raw.headers);
   headers.set("x-author-email", c.get("userEmail"));
-  const owner = c.get("sessionOwnerEmail");
-  if (owner) headers.set("x-owner-email", owner);
   c.req.raw = new Request(c.req.raw, { headers });
 }
 
@@ -2798,10 +2803,12 @@ app.post("/session/:id/share", async (c) => {
   const rl = shareLimiter.check(`share:${sessionId}`, 20, 60 * 60 * 1000);
   if (!rl.allowed) return rateLimitedResponse(rl, "share", email);
   const body = await c.req.raw.json() as Record<string, unknown>;
+  const ownerEmail = c.get("sessionOwnerEmail");
+  if (!ownerEmail) return c.json({ error: "Session has no owner" }, 409);
   const result = await proxyToSharedIndex(c.env, "/shares", {
     body: JSON.stringify({
       sessionId,
-      ownerEmail: email,
+      ownerEmail,
       permission: body.permission ?? "readonly",
       label: body.label,
       expiresAt: body.expiresAt,
@@ -2845,10 +2852,12 @@ app.post("/session/:id/permissions", async (c) => {
   const sessionId = c.req.param("id");
   const email = c.get("userEmail");
   const body = await c.req.raw.json() as Record<string, unknown>;
+  const ownerEmail = c.get("sessionOwnerEmail");
+  if (!ownerEmail) return c.json({ error: "Session has no owner" }, 409);
   return proxyToSharedIndex(c.env, "/permissions", {
     body: JSON.stringify({
       sessionId,
-      ownerEmail: email,
+      ownerEmail,
       granteeEmail: body.granteeEmail,
       permission: body.permission ?? "readonly",
       grantedBy: email,

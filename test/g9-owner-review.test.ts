@@ -3,6 +3,8 @@
 // Identity: real signed RS256 Access JWTs. The JWKS fetch of jose is served by a
 // spy on globalThis.fetch (the only stub of the auth path). Dev mode is turned
 // off for the Worker env only. The model path is the repository's own agentic mock.
+// "unbound" below means registered but never requested: since owners are bound
+// at registration, the agent already stores alice.
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { releaseMockSlowPrompt } from "./helpers/agentic-mock";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
@@ -226,15 +228,15 @@ describe("guest cannot delete or take over", () => {
     expect((await ownerIndex(ADMIN)).some((s) => s.id === id)).toBe(false);
   });
 
-  it("platform admin with a client x-owner-email on an UNBOUND session cannot bind anyone", async () => {
+  it("platform admin with a client x-owner-email on a never-requested session cannot bind anyone (alice is owner from creation)", async () => {
     for (const hdr of ["x-owner-email", "x-dodo-owner-email"]) {
       const id = await newSession({ bind: false });
       const r = await as(ADMIN, "GET", `/session/${id}/messages`, undefined, { [hdr]: MALLORY });
       expect(r.status).toBe(200);
-      expect(await storedOwner(id)).toBeNull();
+      expect(await storedOwner(id)).toBe(ALICE);
       const w = await as(ADMIN, "POST", `/session/${id}/git/init`, { dir: "/repo" }, { [hdr]: MALLORY });
       expect(w.status).toBeLessThan(500);
-      expect(await storedOwner(id)).toBeNull();
+      expect(await storedOwner(id)).toBe(ALICE);
       expect((await as(ALICE, "GET", `/session/${id}`)).status).toBe(200);
       expect(await storedOwner(id)).toBe(ALICE);
     }
@@ -246,7 +248,7 @@ describe("guest cannot delete or take over", () => {
       const r = await as(who, "POST", `/session/${id}/prompt`, { content: "x" }, { "x-owner-email": who, "x-author-email": ALICE });
       expect(r.status).toBe(403);
     }
-    expect(await storedOwner(id)).toBeNull();
+    expect(await storedOwner(id)).toBe(ALICE);
   });
 
   it("prompt by a rw guest: owner stays alice, and a spoofed x-author-email is not recorded as the author", async () => {
@@ -446,14 +448,14 @@ describe("MCP (service token = platform admin)", () => {
     await post({ jsonrpc: "2.0", method: "notifications/initialized" });
     return (await post({ id: 2, jsonrpc: "2.0", method: "tools/call", params: { arguments: args, name } })).t;
   }
-  it("admin MCP calls on alice's unbound session never bind the admin; git_commit author is observed", async () => {
+  it("admin MCP calls on alice's never-requested session never bind the admin", async () => {
     const id = await newSession({ bind: false });
     for (const [name, args] of [["get_messages", { sessionId: id }], ["get_mcp_status", { sessionId: id }], ["git_init", { sessionId: id, dir: "/repo" }], ["send_prompt", { sessionId: id, content: "x" }], ["abort_prompt", { sessionId: id }]] as const) {
       const t = await mcp(name, args as Record<string, unknown>);
       console.log("MCP " + name + " " + t.replace(/\s+/g, " ").slice(0, 160));
       expect(await storedOwner(id)).not.toBe(ADMIN);
     }
-    expect(await storedOwner(id)).toBeNull();
+    expect(await storedOwner(id)).toBe(ALICE);
   });
   it("admin MCP git_commit on alice's session: author is observed (not the admin's own identity?)", async () => {
     const id = await newSession({ bind: true });
@@ -523,13 +525,15 @@ describe("model override is owner-only (x-author-email vs stored owner)", () => 
   });
 });
 
-describe("platform admin grants on someone else's session (observed, not asserted as defect)", () => {
-  it("a grant or share created by the platform admin records the admin as owner; a grantee's first call on an UNBOUND session binds that", async () => {
+describe("platform admin grants on someone else's session", () => {
+  it("a grant created by the platform admin records alice; a grantee's first call on a never-requested session keeps alice", async () => {
     const id = await newSession({ bind: false });
     const g = await as(ADMIN, "POST", `/session/${id}/permissions`, { granteeEmail: MALLORY, permission: "readwrite" });
     expect(g.status).toBeLessThan(300);
     const r = await as(MALLORY, "GET", `/session/${id}/messages`);
     console.log("ADMIN_GRANT_BIND status=" + r.status + " storedOwner=" + (await storedOwner(id)));
+    expect(r.status).toBe(200);
+    expect(await storedOwner(id)).toBe(ALICE);
     const perms = (await (await as(ADMIN, "GET", `/session/${id}/permissions`)).json()) as unknown;
     console.log("ADMIN_GRANT_PERMS " + JSON.stringify(perms).slice(0, 300));
   });

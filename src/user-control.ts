@@ -467,7 +467,10 @@ export class UserControl extends DurableObject<Env> {
           createdBy: z.string().email(),
           kind: z.enum(["user", "seed"]).optional(),
         }).parse(await request.json());
-        const session = this.registerSession(body.id, body.title ?? null, body.ownerEmail, body.createdBy, body.kind ?? "user");
+        const session = await this.registerSession(body.id, body.title ?? null, body.ownerEmail, body.createdBy, body.kind ?? "user");
+        // A fresh idle session is eligible for the idle-sweep in ~10min.
+        // Not inside the alarm (scheduled sessions): it re-arms when it ends.
+        void this.rearmAlarm();
         this.emitUserEvent({ type: "sessions_changed", reason: "created", sessionId: body.id });
         return Response.json(session, { status: 201 });
       }
@@ -1885,7 +1888,19 @@ export class UserControl extends DurableObject<Env> {
 
   // ─── Sessions ───
 
-  private registerSession(id: string, title: string | null, ownerEmail: string, createdBy: string, kind: "user" | "seed" = "user"): SessionIndexRecord {
+  /**
+   * Create a session for this user. The one place a session gets its owner:
+   * the agent is bound to this UserControl's user before the row exists, so a
+   * listed session always has its creator as owner. Safe to repeat for the
+   * same id (a stored owner and an existing row are kept).
+   */
+  private async registerSession(id: string, title: string | null, ownerEmail: string, createdBy: string, kind: "user" | "seed" = "user"): Promise<SessionIndexRecord> {
+    const owner = this.getOwnerEmail() ?? ownerEmail;
+    if (owner.toLowerCase() !== ownerEmail.toLowerCase()) {
+      throw new Error(`Owner email mismatch: this UserControl belongs to ${owner}`);
+    }
+    const agent = await getAgentByName(this.env.CODING_AGENT as never, id);
+    await (agent as unknown as { bindOwner(sessionId: string, ownerEmail: string): Promise<string> }).bindOwner(id, owner);
     const now = nowEpoch();
     this.ctx.storage.sql.exec(
       "INSERT INTO sessions (id, title, status, owner_email, created_by, created_at, updated_at, kind) VALUES (?, ?, 'idle', ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
@@ -1897,10 +1912,6 @@ export class UserControl extends DurableObject<Env> {
       now,
       kind,
     );
-    // A fresh idle session is eligible for the idle-sweep in ~10min.
-    // Fire-and-forget — rearmAlarm only touches DO storage, which is
-    // serialised by the input gate.
-    void this.rearmAlarm();
     return this.getSession(id);
   }
 
@@ -4007,7 +4018,7 @@ export class UserControl extends DurableObject<Env> {
       // 1. Create the session
       let newSessionId: string;
       if (sourceType === "fresh") {
-        newSessionId = this.registerScheduledFreshSession(ownerEmail, title);
+        newSessionId = await this.registerScheduledFreshSession(ownerEmail, title);
       } else {
         const sourceSessionId = row.source_session_id === null ? null : String(row.source_session_id);
         if (!sourceSessionId) throw new Error("fork schedule has no source_session_id");
@@ -4062,21 +4073,11 @@ export class UserControl extends DurableObject<Env> {
     }
   }
 
-  /** Register a fresh session row directly in this DO's session table.
-   *  Avoids DO-to-self round-tripping which would deadlock under the
-   *  alarm's input gate. */
-  private registerScheduledFreshSession(ownerEmail: string, title: string | null): string {
+  /** Register a fresh session directly in this DO (no stub fetch to itself,
+   *  which would deadlock under the alarm's input gate). */
+  private async registerScheduledFreshSession(ownerEmail: string, title: string | null): Promise<string> {
     const sessionId = crypto.randomUUID();
-    const now = nowEpoch();
-    this.ctx.storage.sql.exec(
-      "INSERT INTO sessions (id, title, status, owner_email, created_by, created_at, updated_at) VALUES (?, ?, 'idle', ?, ?, ?, ?)",
-      sessionId,
-      title,
-      ownerEmail,
-      "scheduled-session",
-      now,
-      now,
-    );
+    await this.registerSession(sessionId, title, ownerEmail, "scheduled-session");
     this.emitUserEvent({ type: "sessions_changed", reason: "created", sessionId });
     return sessionId;
   }
@@ -4139,7 +4140,7 @@ export class UserControl extends DurableObject<Env> {
     );
 
     // Register the new session.
-    const sessionId = this.registerScheduledFreshSession(ownerEmail, title);
+    const sessionId = await this.registerScheduledFreshSession(ownerEmail, title);
 
     // Ask the target agent to import the snapshot.
     let importOk = false;

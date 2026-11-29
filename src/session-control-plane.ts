@@ -50,8 +50,7 @@ export interface SessionControlPlane {
 
   setStatus(status: SessionStatus): void;
   setTitle(title: string): void;
-  setOwnerEmail(email: string): void;
-  ensureBootstrap(sessionId: string, ownerEmail?: string | null): void;
+  ensureBootstrap(sessionId: string): void;
   touchUpdated(): void;
 }
 
@@ -108,18 +107,11 @@ export function createSessionControlPlane(kv: MetadataKv): SessionControlPlane {
       kv.write("title", title);
     },
 
-    setOwnerEmail(email) {
-      kv.write("owner_email", email);
-    },
-
-    ensureBootstrap(sessionId, ownerEmail) {
+    ensureBootstrap(sessionId) {
       const now = nowEpoch();
       if (!kv.read("session_id")) {
         kv.write("session_id", sessionId);
         kv.write("created_at", new Date(now * 1000).toISOString());
-      }
-      if (ownerEmail && !kv.read("owner_email")) {
-        kv.write("owner_email", ownerEmail);
       }
       if (!kv.read("status")) {
         kv.write("status", "idle");

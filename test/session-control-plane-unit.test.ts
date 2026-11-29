@@ -14,12 +14,12 @@ describe("SessionControlPlane", () => {
     expect(snap.title).toBeNull();
   });
 
-  it("ensureBootstrap stamps session_id, created_at, updated_at, owner_email, status=idle", () => {
+  it("ensureBootstrap stamps session_id, created_at, updated_at, status=idle and never the owner", () => {
     const kv = createInMemoryMetadataKv();
     const cp = createSessionControlPlane(kv);
-    cp.ensureBootstrap("sess-1", "alice@example.com");
+    cp.ensureBootstrap("sess-1");
     expect(kv.read("session_id")).toBe("sess-1");
-    expect(kv.read("owner_email")).toBe("alice@example.com");
+    expect(kv.read("owner_email")).toBeNull();
     expect(kv.read("status")).toBe("idle");
     expect(kv.read("created_at")).toBeTruthy();
     expect(kv.read("updated_at")).toBeTruthy();
@@ -32,7 +32,7 @@ describe("SessionControlPlane", () => {
       created_at: "2020-01-01T00:00:00.000Z",
     });
     const cp = createSessionControlPlane(kv);
-    cp.ensureBootstrap("new-id", "second@example.com");
+    cp.ensureBootstrap("new-id");
     expect(kv.read("session_id")).toBe("original");
     expect(kv.read("owner_email")).toBe("first@example.com");
     expect(kv.read("created_at")).toBe("2020-01-01T00:00:00.000Z");

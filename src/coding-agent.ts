@@ -65,6 +65,8 @@ const COMPLETION_WEBHOOK_KEY = "completion_webhook";
 const CONFIG_REFRESH_PENDING = "config_refresh_pending";
 /** The owner's default model as of the last config rebuild (the next prompt uses it unless the session has an override). */
 const OWNER_MODEL_KEY = "owner_default_model";
+/** Routes that run the model on the owner's config and bill: refused (409) on a session with no stored owner. */
+const OWNER_REQUIRED_PATHS = new Set(["/message", "/prompt", "/generate", "/edit-image"]);
 /** While a person is needed, poke the browser this often (Browser Run idle keep_alive is 180 s). */
 const BROWSER_WARM_INTERVAL_SECONDS = 120;
 /** ~20 minutes of keeping the browser alive for a handoff. */
@@ -1451,13 +1453,10 @@ export class CodingAgent extends CodingAgentBase {
 
   async onRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    // Bind the owner from the first trusted x-owner-email. A stored owner is
-    // never replaced by a request: handlers below read only the stored owner.
-    const incomingEmail = (request.headers.get("x-owner-email") ?? request.headers.get("x-dodo-owner-email") ?? "")
-      .trim()
-      .toLowerCase();
-    if (incomingEmail) {
-      await this.reconcileOwnerIdentity(incomingEmail);
+    // No request names the owner: bindOwner set it when the session was
+    // registered, and handlers read only the stored owner.
+    if (request.method === "POST" && OWNER_REQUIRED_PATHS.has(url.pathname) && !this.readMetadata("owner_email")) {
+      return Response.json({ error: "Session has no owner: it was registered before owners were bound at creation" }, { status: 409 });
     }
 
     // One-time copy of legacy R2 workspace files into the computer workspace.
@@ -2463,7 +2462,7 @@ export class CodingAgent extends CodingAgentBase {
   private async handleExecute(request: Request): Promise<Response> {
     const body = executeCodeSchema.parse(await request.json());
     const ownerEmail = this.readMetadata("owner_email") ?? undefined;
-    this.ensureMetadata(this.requireSessionId(request), ownerEmail);
+    this.ensureMetadata(this.requireSessionId(request));
 
     if (!this.env.LOADER) {
       throw new Error("Dynamic Worker loader is not configured");
@@ -2832,7 +2831,7 @@ export class CodingAgent extends CodingAgentBase {
     const body = cronCreateSchema.parse(await request.json());
     const ownerEmail = this.readMetadata("owner_email");
     if (!ownerEmail) return Response.json({ error: "Session owner required" }, { status: 403 });
-    this.ensureMetadata(this.requireSessionId(request), ownerEmail);
+    this.ensureMetadata(this.requireSessionId(request));
     return Response.json(await this.createCronJob(body), { status: 201 });
   }
 
@@ -3241,7 +3240,7 @@ export class CodingAgent extends CodingAgentBase {
 
   private async handleImportSnapshot(request: Request): Promise<Response> {
     const ownerEmail = this.readMetadata("owner_email");
-    this.ensureMetadata(this.requireSessionId(request), ownerEmail);
+    this.ensureMetadata(this.requireSessionId(request));
     const url = new URL(request.url);
     let snapshotInput: unknown;
     const snapshotId = url.searchParams.get("snapshotId");
@@ -3319,7 +3318,7 @@ export class CodingAgent extends CodingAgentBase {
     const authorEmail = request.headers.get("x-author-email");
     const ownerEmail = this.readMetadata("owner_email");
     this.mcpDepth = parseInt(request.headers.get("x-dodo-mcp-depth") ?? "0", 10) || 0;
-    this.ensureMetadata(sessionId, ownerEmail);
+    this.ensureMetadata(sessionId);
     const overrideDenied = this.applyModelOverride(input, authorEmail);
     if (overrideDenied) return overrideDenied;
 
@@ -3483,7 +3482,7 @@ export class CodingAgent extends CodingAgentBase {
     const authorEmail = request.headers.get("x-author-email");
     const ownerEmail = this.readMetadata("owner_email");
     this.mcpDepth = parseInt(request.headers.get("x-dodo-mcp-depth") ?? "0", 10) || 0;
-    this.ensureMetadata(sessionId, ownerEmail);
+    this.ensureMetadata(sessionId);
     const overrideDenied = this.applyModelOverride(input, authorEmail);
     if (overrideDenied) return overrideDenied;
     this.ensureThinkConfig(request);
@@ -3538,7 +3537,7 @@ export class CodingAgent extends CodingAgentBase {
     const sessionId = this.requireSessionId(request);
     const authorEmail = request.headers.get("x-author-email");
     const ownerEmail = this.readMetadata("owner_email");
-    this.ensureMetadata(sessionId, ownerEmail);
+    this.ensureMetadata(sessionId);
     this.ensureThinkConfig(request);
     return this.runImageGeneration({
       prompt: input.content,
@@ -3555,7 +3554,7 @@ export class CodingAgent extends CodingAgentBase {
     const sessionId = this.requireSessionId(request);
     const authorEmail = request.headers.get("x-author-email");
     const ownerEmail = this.readMetadata("owner_email");
-    this.ensureMetadata(sessionId, ownerEmail);
+    this.ensureMetadata(sessionId);
     this.ensureThinkConfig(request);
     return this.runImageGeneration({
       prompt: input.content,
@@ -5356,8 +5355,8 @@ export class CodingAgent extends CodingAgentBase {
     return { userMsgId, userMsg };
   }
 
-  private ensureMetadata(sessionId: string, ownerEmail?: string | null): void {
-    this.control.ensureBootstrap(sessionId, ownerEmail);
+  private ensureMetadata(sessionId: string): void {
+    this.control.ensureBootstrap(sessionId);
   }
 
    private readSessionDetails(): SessionState {
@@ -5846,29 +5845,25 @@ export class CodingAgent extends CodingAgentBase {
   }
 
   /**
-   * Bind the session owner from a trusted x-owner-email when none is stored.
-   * A stored owner is never replaced.
+   * The only writer of the session owner. UserControl calls it once, when it
+   * registers the session for its own user, so the owner is the creator. A
+   * stored owner is never replaced; the return value is the stored owner.
    */
-  async reconcileOwnerIdentity(incomingEmail: string | null | undefined): Promise<void> {
-    if (!incomingEmail) return;
-    const normalisedIncoming = incomingEmail.trim().toLowerCase();
-    if (!normalisedIncoming) return;
+  async bindOwner(sessionId: string, ownerEmail: string): Promise<string> {
+    const owner = ownerEmail.trim().toLowerCase();
     const stored = this.readMetadata("owner_email");
-    const normalisedStored = stored ? stored.trim().toLowerCase() : null;
-    if (normalisedStored === normalisedIncoming) return;
-    if (normalisedStored) {
-      // The stored owner is the only source of truth. A different value
-      // means a caller passed someone else (F-18): ignore it.
-      log("warn", "owner header ignored", { storedEmail: stored, incomingEmail: normalisedIncoming });
-      return;
+    if (stored) {
+      if (stored !== owner) log("warn", "bindOwner: stored owner kept", { sessionId, storedEmail: stored, ownerEmail: owner });
+      return stored;
     }
-    log("info", "owner bound", { incomingEmail: normalisedIncoming });
-    await this.clearAllMcpConnections();
-    this.writeMetadata("owner_email", normalisedIncoming);
-    // clearAllMcpConnections() already zeroes mcpConnectedAt /
-    // mcpEnabledConfigsFingerprint; forceReconnect bypasses the cache
-    // anyway. Owner changed = the previous connect state is irrelevant.
-    await this.connectMcpServers({ forceReconnect: true });
+    this.ensureMetadata(sessionId);
+    this.writeMetadata("owner_email", owner);
+    return owner;
+  }
+
+  /** The stored owner, for the Worker when the caller is not the owner. */
+  async storedOwner(): Promise<string | null> {
+    return this.readMetadata("owner_email");
   }
 
   async refreshMcpState(mcpId: string, callbackHost?: string): Promise<void> {
@@ -6341,7 +6336,7 @@ export class CodingAgent extends CodingAgentBase {
    * `onChatMessage()` calls this on every turn — without the cache, every
    * turn paid the full reconnect + listTools cost (500ms–2s with a typical
    * 7-server config). Use `forceReconnect: true` from explicit paths like
-   * `reconcileOwnerIdentity()` and post-auth-failure retries to bypass it.
+   * post-auth-failure retries to bypass it.
    *
    * Per-config auth-header resolution is parallelised — previously the loop
    * was sequential, so every additional server added a serial round-trip to
@@ -6729,7 +6724,7 @@ export class CodingAgent extends CodingAgentBase {
   private async handleModelOverride(request: Request): Promise<Response> {
     const parsed = modelOverrideBodySchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return Response.json({ error: parsed.error.issues[0]?.message ?? "Invalid body" }, { status: 400 });
-    this.ensureMetadata(this.requireSessionId(request), this.readMetadata("owner_email"));
+    this.ensureMetadata(this.requireSessionId(request));
     const denied = this.applyModelOverride(parsed.data, request.headers.get("x-author-email"));
     if (denied) return denied;
     // Idle: rebuild the session config now, so the details, /debug/compaction
