@@ -76,12 +76,12 @@ describe("the owner is set at creation, from the creator", () => {
     expect(await storedOwner(id2)).toBe(ALICE);
   });
 
-  it("a session row without a bound agent (written before this change) answers 409, not 502 or 400", async () => {
+  it("a session row without a bound agent (written before this change) answers 409, not 502 or 400, to anyone but the user whose index lists it", async () => {
     const id = crypto.randomUUID();
     await runInDurableObject(base.USER_CONTROL.get(base.USER_CONTROL.idFromName(ALICE)), async (_o, state) => {
       state.storage.sql.exec("INSERT INTO sessions (id, title, status, owner_email, created_by, created_at, updated_at, kind) VALUES (?, NULL, 'idle', ?, ?, 0, 0, 'user')", id, ALICE, ALICE);
     });
-    for (const who of [ADMIN, ALICE]) {
+    for (const who of [ADMIN]) {
       const m = await as(who, "POST", `/session/${id}/message`, { content: "hi" });
       expect(m.status, `${who} message`).toBe(409);
       const p = await as(who, "POST", `/session/${id}/prompt`, { content: "hi" });

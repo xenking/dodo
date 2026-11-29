@@ -468,6 +468,7 @@ export class UserControl extends DurableObject<Env> {
           kind: z.enum(["user", "seed"]).optional(),
         }).parse(await request.json());
         const session = await this.registerSession(body.id, body.title ?? null, body.ownerEmail, body.createdBy, body.kind ?? "user");
+        if (!session) return Response.json({ error: "Session belongs to another user" }, { status: 409 });
         // A fresh idle session is eligible for the idle-sweep in ~10min.
         // Not inside the alarm (scheduled sessions): it re-arms when it ends.
         void this.rearmAlarm();
@@ -485,8 +486,14 @@ export class UserControl extends DurableObject<Env> {
 
       if (request.method === "GET" && url.pathname.match(/^\/sessions\/[^/]+\/check$/)) {
         const sessionId = decodeURIComponent(url.pathname.split("/").at(-2) ?? "");
-        const row = (Array.from(this.ctx.storage.sql.exec("SELECT id FROM sessions WHERE id = ?", sessionId))[0] as SqlRow | null);
+        const row = (Array.from(this.ctx.storage.sql.exec("SELECT id, owner_email, owner_bound FROM sessions WHERE id = ?", sessionId))[0] as SqlRow | null);
         if (!row) return Response.json({ error: "Session not found" }, { status: 404 });
+        // A row registered before owners were bound at creation: this index
+        // lists the session, so its user is the owner. Bind once.
+        if (!Number(row.owner_bound)) {
+          await this.bindAgentOwner(sessionId, String(row.owner_email));
+          this.ctx.storage.sql.exec("UPDATE sessions SET owner_bound = 1 WHERE id = ?", sessionId);
+        }
         return Response.json({ found: true });
       }
 
@@ -1433,6 +1440,13 @@ export class UserControl extends DurableObject<Env> {
       this.ctx.storage.sql.exec("ALTER TABLE sessions ADD COLUMN has_prompts INTEGER NOT NULL DEFAULT 0");
     } catch { /* column already exists */ }
 
+    // owner_bound = 1 once the session's agent is known to be bound to this
+    // user. 0 for rows registered before owners were bound at creation:
+    // the first owner check binds them.
+    try {
+      this.ctx.storage.sql.exec("ALTER TABLE sessions ADD COLUMN owner_bound INTEGER NOT NULL DEFAULT 0");
+    } catch { /* column already exists */ }
+
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS memory_entries (
         id TEXT PRIMARY KEY,
@@ -1890,20 +1904,20 @@ export class UserControl extends DurableObject<Env> {
 
   /**
    * Create a session for this user. The one place a session gets its owner:
-   * the agent is bound to this UserControl's user before the row exists, so a
-   * listed session always has its creator as owner. Safe to repeat for the
-   * same id (a stored owner and an existing row are kept).
+   * the agent is bound to this UserControl's user before the row exists.
+   * Safe to repeat for the same id. Returns null, and lists nothing, when the
+   * agent is already bound to another user: an index never lists a session
+   * someone else owns.
    */
-  private async registerSession(id: string, title: string | null, ownerEmail: string, createdBy: string, kind: "user" | "seed" = "user"): Promise<SessionIndexRecord> {
+  private async registerSession(id: string, title: string | null, ownerEmail: string, createdBy: string, kind: "user" | "seed" = "user"): Promise<SessionIndexRecord | null> {
     const owner = this.getOwnerEmail() ?? ownerEmail;
     if (owner.toLowerCase() !== ownerEmail.toLowerCase()) {
       throw new Error(`Owner email mismatch: this UserControl belongs to ${owner}`);
     }
-    const agent = await getAgentByName(this.env.CODING_AGENT as never, id);
-    await (agent as unknown as { bindOwner(sessionId: string, ownerEmail: string): Promise<string> }).bindOwner(id, owner);
+    if (!(await this.bindAgentOwner(id, owner))) return null;
     const now = nowEpoch();
     this.ctx.storage.sql.exec(
-      "INSERT INTO sessions (id, title, status, owner_email, created_by, created_at, updated_at, kind) VALUES (?, ?, 'idle', ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+      "INSERT INTO sessions (id, title, status, owner_email, created_by, created_at, updated_at, kind, owner_bound) VALUES (?, ?, 'idle', ?, ?, ?, ?, ?, 1) ON CONFLICT(id) DO UPDATE SET owner_bound = 1",
       id,
       title,
       ownerEmail,
@@ -1913,6 +1927,17 @@ export class UserControl extends DurableObject<Env> {
       kind,
     );
     return this.getSession(id);
+  }
+
+  /**
+   * Bind the session's agent to this UserControl's user (a stored owner is
+   * kept). True when the agent's owner is this user.
+   */
+  private async bindAgentOwner(id: string, fallbackOwner: string): Promise<boolean> {
+    const owner = (this.getOwnerEmail() ?? fallbackOwner).trim().toLowerCase();
+    const agent = await getAgentByName(this.env.CODING_AGENT as never, id);
+    const stored = await (agent as unknown as { bindOwner(sessionId: string, ownerEmail: string): Promise<string> }).bindOwner(id, owner);
+    return stored === owner;
   }
 
   private touchSession(id: string, patch: { status?: string; title?: string | null }): SessionIndexRecord {
@@ -4077,7 +4102,7 @@ export class UserControl extends DurableObject<Env> {
    *  which would deadlock under the alarm's input gate). */
   private async registerScheduledFreshSession(ownerEmail: string, title: string | null): Promise<string> {
     const sessionId = crypto.randomUUID();
-    await this.registerSession(sessionId, title, ownerEmail, "scheduled-session");
+    if (!(await this.registerSession(sessionId, title, ownerEmail, "scheduled-session"))) throw new Error(`Session ${sessionId} belongs to another user`);
     this.emitUserEvent({ type: "sessions_changed", reason: "created", sessionId });
     return sessionId;
   }

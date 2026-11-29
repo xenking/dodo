@@ -13,7 +13,6 @@ import type { Env } from "./types";
 const API_CATALOG = [
   // Sessions
   { method: "GET", path: "/sessions", description: "List all sessions", params: [] },
-  { method: "POST", path: "/sessions", description: "Create a session", params: [{ name: "id", in: "body" }, { name: "title", in: "body", optional: true }, { name: "ownerEmail", in: "body" }, { name: "createdBy", in: "body" }] },
   { method: "GET", path: "/sessions/{sessionId}/check", description: "Check if a session exists", params: [{ name: "sessionId", in: "path" }] },
   { method: "PATCH", path: "/sessions/{sessionId}", description: "Update session (status, title)", params: [{ name: "sessionId", in: "path" }, { name: "status", in: "body", optional: true }, { name: "title", in: "body", optional: true }] },
   { method: "POST", path: "/sessions/{sessionId}/soft-delete", description: "Soft-delete a session (recoverable for 5 min)", params: [{ name: "sessionId", in: "path" }] },
@@ -246,6 +245,12 @@ function buildDodoClient(env: Env, userEmail: string | undefined, depth: number)
   return {
     async request(options: { method: string; path: string; query?: Record<string, string | number | boolean | undefined>; body?: unknown }) {
       const { method, path, query, body } = options;
+      // Registering a session id the caller picked would list (and, for a
+      // session with no owner yet, bind) someone else's session under the
+      // caller. Session ids come from the server: the create_session tool.
+      if (method.toUpperCase() === "POST" && new URL(`https://user-control${path}`).pathname === "/sessions") {
+        throw new Error("POST /sessions is not available here: use the create_session tool");
+      }
 
       // Determine target based on path prefix
       const isAgentPath = path.startsWith("/agent/");
