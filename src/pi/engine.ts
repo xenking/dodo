@@ -32,6 +32,7 @@ import {
   section,
   type Submission,
   type SubmissionDraft,
+  type Wake,
 } from "@earendil-works/pi-durable";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
@@ -101,6 +102,7 @@ export interface PiEngineHost {
   emit(event: { type: string; data: unknown }): void;
   /** The loop guard nudged or refused a tool. */
   onLoopVerdict?(verdict: LoopVerdict): void;
+  onWake?(wake: Wake): void;
   log(level: "info" | "warn" | "error", message: string, fields?: Record<string, unknown>): void;
 }
 
@@ -191,6 +193,7 @@ export class PiEngine {
   private database: DurableObjectSqliteDatabase | undefined;
   private readonly registry = createRegistry();
   private readonly ctx: Context = BACKGROUND_CONTEXT;
+  private attachedTurns = 0;
 
   constructor(private readonly host: PiEngineHost) {
     this.registry.install(
@@ -226,6 +229,7 @@ export class PiEngine {
             registry: this.registry,
             settings: SETTINGS,
             onReport: (report) => this.report(report),
+            onWake: this.host.onWake,
           },
           this.ctx,
         );
@@ -271,6 +275,14 @@ export class PiEngine {
   /** Continue any run a previous isolate left unfinished. */
   async resume(): Promise<void> {
     (await this.open()).resume();
+  }
+
+  /** A recovered prompt must attach its tools and event bridge before an alarm can advance it. */
+  async resumeFromWake(hasActivePrompt: () => boolean): Promise<Wake | undefined> {
+    const harness = await this.open();
+    if (hasActivePrompt() && this.attachedTurns === 0) return undefined;
+    harness.resume();
+    return harness.wake();
   }
 
   /** Run (or reattach to) the turn for one Dodo prompt. */
@@ -328,6 +340,7 @@ export class PiEngine {
       void root.abort(this.ctx).catch(() => {});
     };
     let settled: Awaited<ReturnType<Submission["wait"]>>;
+    this.attachedTurns++;
     try {
       if (!submission) {
         bail();
@@ -358,6 +371,7 @@ export class PiEngine {
         throw err;
       });
     } finally {
+      this.attachedTurns--;
       input.signal?.removeEventListener("abort", onAbort);
       await watch.stop().catch(() => {});
       // stop() leaves a listener call that is already running.

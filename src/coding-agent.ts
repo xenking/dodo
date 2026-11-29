@@ -30,6 +30,7 @@ import { entriesToMessages, PiEngine, type PiUserContent, piUnansweredMessage } 
 import { agentModelRef, setDodoProvider } from "./pi/models";
 import { createModels, type Models } from "@earendil-works/pi-ai/models";
 import { buildToolsExtension } from "./pi/tools";
+import { PiWake } from "./pi/wake";
 import type { Browser } from "agents/browser";
 import { MCPAuthorizationRequiredError } from "agents/mcp/client";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
@@ -643,6 +644,7 @@ export class CodingAgent extends CodingAgentBase {
    *  brains nudge themselves if they didn't call chat_reply). */
   private _toolCallNames: Set<string> = new Set();
   private _piEngine: PiEngine | null = null;
+  private readonly piWake: PiWake;
   /** Model access for the pi engine, built for one gateway config. */
   private _piModels: { key: string; model: string; ids: string[]; models: Models } | undefined;
   /** Last known pi transcript length, for the sync messageCount() read. */
@@ -792,6 +794,11 @@ export class CodingAgent extends CodingAgentBase {
       },
     };
     this.control = createSessionControlPlane(this.metadataKv);
+    this.piWake = new PiWake(
+      () => this.piEngine().resumeFromWake(() => this.control.readActivePromptId() !== null),
+      (work) => this.ctx.waitUntil(work),
+    );
+    this.lifecycle.use(this.piWake);
     this.goalStore = createGoalStateStore(this.metadataKv);
     this.watchdogStore = createWatchdogState(this.metadataKv);
     this.modelOverride = createModelOverrideStore(this.metadataKv);
@@ -4635,6 +4642,7 @@ export class CodingAgent extends CodingAgentBase {
   private piEngine(): PiEngine {
     this._piEngine ??= new PiEngine({
       storage: this.ctx.storage,
+      onWake: this.piWake.onWake,
       // pi calls this at every model use; rebuild only when the config
       // changes. Model and gateway don't change while a prompt runs
       // (readAppConfig keepRunning, ensureThinkConfig), so the running turn's
