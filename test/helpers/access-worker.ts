@@ -98,8 +98,8 @@ export async function aliceSession(): Promise<string> {
   return id;
 }
 
-export async function mcp(name: string, args: Record<string, unknown>): Promise<string> {
-  const headers: Record<string, string> = { Accept: "application/json, text/event-stream", Authorization: "Bearer test-mcp-token", "content-type": "application/json" };
+export async function mcp(name: string, args: Record<string, unknown>, token = "test-mcp-token"): Promise<string> {
+  const headers: Record<string, string> = { Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}`, "content-type": "application/json" };
   const post = async (b: unknown) => {
     const ctx = createExecutionContext();
     const r = await worker.fetch(new Request("https://dodo.example/mcp", { method: "POST", headers, body: JSON.stringify(b) }), workerEnv, ctx);
@@ -131,3 +131,9 @@ export async function setupAccess(): Promise<void> {
   }
 }
 
+/** A per-user MCP token for `who`, created through the real Worker route. */
+export async function userMcpToken(who: string): Promise<string> {
+  const r = await as(who, "POST", "/api/user/mcp-tokens", { label: "test" });
+  expect(r.status).toBe(200);
+  return ((await r.json()) as { token: string }).token;
+}

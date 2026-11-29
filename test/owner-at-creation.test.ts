@@ -86,6 +86,9 @@ describe("the owner is set at creation, from the creator", () => {
       expect(m.status, `${who} message`).toBe(409);
       const p = await as(who, "POST", `/session/${id}/prompt`, { content: "hi" });
       expect(p.status, `${who} prompt`).toBe(409);
+      for (const [path, body] of [["/generate", { prompt: "x" }], ["/edit-image", { prompt: "x", images: [] }], ["/cron", { type: "delayed", delayInSeconds: 3600, description: "d", prompt: "p" }]] as const) {
+        expect((await as(who, "POST", `/session/${id}${path}`, body)).status, `${who} ${path}`).toBe(409);
+      }
     }
     expect(await storedOwner(id)).toBeNull();
   });
