@@ -79,23 +79,11 @@ export async function verifyAccess(request: Request, env: Env): Promise<AccessId
     return { email: DEV_EMAIL, source: "dev" };
   }
 
-  // When Access is not configured, ONLY trust the client-set
-  // Cf-Access-Authenticated-User-Email header in dev mode. In production
-  // (no dev flag, no Access JWT validation), there is no way to verify
-  // that header came from an Access edge — refuse the request rather than
-  // accept arbitrary identities. (audit finding M1)
   if (!isAccessConfigured(env)) {
-    if (!isDevMode(env)) {
-      throw new AuthError(
-        "Cloudflare Access is not configured (CF_ACCESS_AUD / CF_ACCESS_TEAM_DOMAIN). Configure Access or set ALLOW_UNAUTHENTICATED_DEV=true for local dev.",
-        500,
-      );
-    }
-    const headerEmail = canonicalizeEmail(request.headers.get("Cf-Access-Authenticated-User-Email"));
-    if (headerEmail) return { email: headerEmail, source: "access" };
-    const admin = resolveAdminEmail(env);
-    if (admin) return { email: admin, source: "dev" };
-    throw new AuthError("ADMIN_EMAIL is not configured. Set it with: wrangler secret put ADMIN_EMAIL", 500);
+    throw new AuthError(
+      "Cloudflare Access is not configured (CF_ACCESS_AUD / CF_ACCESS_TEAM_DOMAIN). Configure Access or set ALLOW_UNAUTHENTICATED_DEV=true for local dev.",
+      500,
+    );
   }
 
   const token = readAccessToken(request);
@@ -125,10 +113,8 @@ export async function verifyAccess(request: Request, env: Env): Promise<AccessId
     if (admin) return { email: admin, source: "service-token" };
   }
 
-  const rawEmail = (typeof payload.email === "string" ? payload.email : null) ??
-    request.headers.get("Cf-Access-Authenticated-User-Email");
   return {
-    email: canonicalizeEmail(rawEmail),
+    email: canonicalizeEmail(typeof payload.email === "string" ? payload.email : null),
     source: "access",
   };
 }
