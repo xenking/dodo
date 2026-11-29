@@ -344,6 +344,15 @@ describe("SessionLifecycle.abortActive", () => {
     expect(r).toEqual({ kind: "noop" });
   });
 
+  it("does not abort a different active prompt when a targeted cancel is retried", async () => {
+    const h = makeLifecycle({ uuidSeq: ["p-1", "p-2"] });
+    await h.lifecycle.start({ source: "user", content: "first" });
+    expect(await h.lifecycle.abortActive("p-1")).toEqual({ kind: "aborted", promptId: "p-1" });
+    await h.lifecycle.start({ source: "user", content: "next" });
+    expect(await h.lifecycle.abortActive("p-1")).toEqual({ kind: "noop" });
+    expect(h.kv.read("active_prompt_id")).toBe("p-2");
+  });
+
   it("cancels the AbortController, the fiber, and marks the prompt aborted", async () => {
     const h = makeLifecycle({ uuidSeq: ["p-1"] });
     await h.lifecycle.start({ source: "user", content: "running" });

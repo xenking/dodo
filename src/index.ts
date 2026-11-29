@@ -2672,7 +2672,8 @@ app.get("/session/:id/ws", async (c) => {
 app.post("/session/:id/abort", async (c) => {
   const denied = requirePermission(c, "write");
   if (denied) return denied;
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/abort");
+  const search = new URL(c.req.raw.url).search;
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), `/abort${search}`);
 });
 
 // Set or clear the per-session model override without sending a prompt.

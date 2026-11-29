@@ -313,7 +313,7 @@ export interface SessionLifecycleDeps {
 export interface SessionLifecycle {
   start(intent: StartIntent): Promise<StartOutcome>;
   finish(promptId: string, cause: FinishCause): Promise<void>;
-  abortActive(): Promise<AbortOutcome>;
+  abortActive(expectedPromptId?: string): Promise<AbortOutcome>;
   /** Read-only snapshot for SSE / HTTP responders. */
   snapshot(): SessionControlSnapshot;
   /** Read goal state via the underlying store. Convenience accessor. */
@@ -553,9 +553,9 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps): SessionLifec
     }
   }
 
-  async function abortActive(): Promise<AbortOutcome> {
+  async function abortActive(expectedPromptId?: string): Promise<AbortOutcome> {
     const promptId = deps.control.readActivePromptId();
-    if (!promptId) return { kind: "noop" };
+    if (!promptId || (expectedPromptId !== undefined && promptId !== expectedPromptId)) return { kind: "noop" };
 
     // Signal the in-flight AbortController BEFORE marking the row
     // aborted so a late-arriving "completed" from runThinkChat can't

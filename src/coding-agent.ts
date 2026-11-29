@@ -1909,7 +1909,7 @@ export class CodingAgent extends CodingAgentBase {
       }
 
       if (request.method === "POST" && url.pathname === "/abort") {
-        return await this.handleAbort();
+        return await this.handleAbort(url.searchParams.get("promptId") ?? undefined);
       }
 
       if (request.method === "PUT" && url.pathname === "/model-override") {
@@ -3774,10 +3774,10 @@ export class CodingAgent extends CodingAgentBase {
     return { messageId: assistantMsgId, record };
   }
 
-  private async handleAbort(): Promise<Response> {
-    const r = await this.sessionLifecycle.abortActive();
+  private async handleAbort(expectedPromptId?: string): Promise<Response> {
+    const r = await this.sessionLifecycle.abortActive(expectedPromptId);
     if (r.kind === "noop") {
-      return Response.json({ error: "No active prompt" }, { status: 409 });
+      return Response.json({ aborted: false });
     }
     return Response.json({ aborted: true, promptId: r.promptId });
   }
