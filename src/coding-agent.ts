@@ -3448,6 +3448,29 @@ export class CodingAgent extends CodingAgentBase {
 
   private async handlePrompt(request: Request): Promise<Response> {
     const input = sendMessageSchema.parse(await request.json());
+    const idempotencyKey = request.headers.get("idempotency-key");
+    if (!idempotencyKey) return this.handlePromptOnce(request, input);
+    if (idempotencyKey.length > 200) {
+      return Response.json({ error: "Idempotency-Key is too long" }, { status: 400 });
+    }
+    const payload = JSON.stringify([request.headers.get("x-author-email"), input]);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
+    const payloadHash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS prompt_receipts (idempotency_key TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, status INTEGER, body TEXT, created_at INTEGER NOT NULL)");
+    const prior = sql.exec<{ payload_hash: string; status: number | null; body: string | null }>("SELECT payload_hash, status, body FROM prompt_receipts WHERE idempotency_key = ?", idempotencyKey).toArray()[0];
+    if (prior && prior.payload_hash !== payloadHash) return Response.json({ error: "Idempotency-Key reused with a different payload" }, { status: 409 });
+    if (prior?.body != null) return new Response(prior.body, { status: prior.status ?? 202, headers: { "content-type": "application/json", "idempotent-replay": "true" } });
+    if (prior) return Response.json({ error: "A submission with this Idempotency-Key is in progress or was interrupted before its receipt; retry later or reconcile" }, { status: 409 });
+    sql.exec("INSERT INTO prompt_receipts (idempotency_key, payload_hash, created_at) VALUES (?, ?, ?)", idempotencyKey, payloadHash, Date.now());
+    const response = await this.handlePromptOnce(request, input);
+    if (response.status >= 500) return response;
+    const body = await response.text();
+    sql.exec("UPDATE prompt_receipts SET status = ?, body = ? WHERE idempotency_key = ?", response.status, body, idempotencyKey);
+    return new Response(body, { status: response.status, headers: response.headers });
+  }
+
+  private async handlePromptOnce(request: Request, input: z.infer<typeof sendMessageSchema>): Promise<Response> {
     const sessionId = this.requireSessionId(request);
     const authorEmail = request.headers.get("x-author-email");
     const ownerEmail = request.headers.get("x-owner-email");
