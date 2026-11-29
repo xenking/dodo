@@ -80,6 +80,7 @@ import {
   type MetadataKv,
   type SessionControlPlane,
 } from "./session-control-plane";
+import { SessionEventLog } from "./session-event-log";
 import {
   type GoalState,
   type GoalStatus,
@@ -529,6 +530,11 @@ export class CodingAgent extends CodingAgentBase {
 
 
   private readonly clients = new Map<WritableStreamDefaultWriter<Uint8Array>, Promise<void>>();
+  private eventLog?: SessionEventLog;
+
+  private sessionEvents(): SessionEventLog {
+    return this.eventLog ??= new SessionEventLog(this.ctx.storage.sql);
+  }
   /** Connected MCP gatekeepers, populated by connectMcpServers(). */
   private mcpGatekeepers: McpClient[] = [];
   /**
@@ -5531,25 +5537,30 @@ export class CodingAgent extends CodingAgentBase {
   }
 
   private openEventStream(request: Request): Response {
+    const lastEvent = request.headers.get("last-event-id");
+    const cursor = lastEvent === null ? null : Number(lastEvent);
+    if (lastEvent !== null && (!/^\d+$/.test(lastEvent) || !Number.isSafeInteger(cursor))) {
+      return Response.json({ error: "Invalid Last-Event-ID" }, { status: 400 });
+    }
+    const replay = cursor === null ? undefined : this.sessionEvents().replay(cursor);
     const stream = new TransformStream<Uint8Array>();
     const writer = stream.writable.getWriter();
-    this.clients.set(writer, Promise.resolve());
+    const ready = JSON.stringify(this.readSessionDetails());
+    const todos = JSON.stringify({ items: this.listTodos() });
+    const bootstrap = async () => {
+      await this.writeEvent(writer, "ready", ready);
+      await this.writeEvent(writer, "todos", todos);
+      if (replay?.kind === "reset") {
+        await this.writeEvent(writer, "cursor_reset", JSON.stringify({ reason: "replay_unavailable" }), replay.latest);
+      } else for (const event of replay?.events ?? []) {
+        await this.writeEvent(writer, event.type, event.data!, event.id);
+      }
+    };
+    this.clients.set(writer, bootstrap().catch(() => {
+      this.clients.delete(writer);
+      void writer.abort().catch(() => {});
+    }));
     this.setState({ ...this.readSessionDetails() });
-
-    // Catches required: if the client disconnects before the first writes
-    // resolve, the readable side tears down and writer.write() rejects with
-    // "The readable side of this TransformStream is no longer readable".
-    // Without a handler that surfaces as an unhandled rejection in tests.
-    void this.writeEvent(writer, { data: this.readSessionDetails(), type: "ready" })
-      .catch(() => {
-        this.clients.delete(writer);
-      });
-    // Replay current todos so a freshly-connected client is hydrated without
-    // needing a separate fetch round-trip.
-    void this.writeEvent(writer, { data: { items: this.listTodos() }, type: "todos" })
-      .catch(() => {
-        this.clients.delete(writer);
-      });
 
     // Periodic heartbeat. Cloudflare and intermediate proxies drop idle
     // SSE connections after ~100s — without a heartbeat, long-idle
@@ -5587,8 +5598,9 @@ export class CodingAgent extends CodingAgentBase {
     });
   }
 
-  private async writeEvent(writer: WritableStreamDefaultWriter<Uint8Array>, event: SessionEvent): Promise<void> {
-    const payload = `event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
+  private async writeEvent(writer: WritableStreamDefaultWriter<Uint8Array>, type: string, data: string, id?: number): Promise<void> {
+    const cursor = id === undefined ? "" : `id: ${id}\n`;
+    const payload = `${cursor}event: ${type}\ndata: ${data}\n\n`;
     // Bound the per-write wait so a stuck client can't pin a chained
     // promise forever, holding DO CPU time and blocking GC of the event.
     // 5s is generous for a healthy client and short enough that an
@@ -5601,12 +5613,14 @@ export class CodingAgent extends CodingAgentBase {
   }
 
   private emitEvent(event: SessionEvent): void {
+    const data = JSON.stringify(event.data) ?? "null";
+    const id = this.sessionEvents().append(event, data);
     // Broadcast to SSE clients — chain writes per-writer to prevent
     // concurrent writer.write() calls which violate the WritableStream
     // contract and silently disconnect clients.
     for (const [writer, pending] of [...this.clients]) {
       const next = pending
-        .then(() => this.writeEvent(writer, event))
+        .then(() => this.writeEvent(writer, event.type, data, id))
         .catch(() => {
           this.clients.delete(writer);
         });
@@ -7184,6 +7198,7 @@ export class CodingAgent extends CodingAgentBase {
     this.ctx.storage.sql.exec("DELETE FROM message_attachments");
     this.ctx.storage.sql.exec("DELETE FROM session_documents");
     this.ctx.storage.sql.exec("DELETE FROM prompts");
+    this.sessionEvents().clear();
     this.ctx.storage.sql.exec("DELETE FROM prompt_queue");
     this.ctx.storage.sql.exec("DELETE FROM cron_jobs");
     this.ctx.storage.sql.exec("DELETE FROM session_todos");
