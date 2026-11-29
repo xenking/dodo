@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { stripTokenExpiry } from "../src/coding-agent";
-import { createExecutionContext, runDurableObjectAlarm, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import type { Env } from "../src/types";
 import { releaseMockSlowPrompt, resetMockAgentic } from "./helpers/agentic-mock";
@@ -540,14 +540,20 @@ describe("Dodo foundation", () => {
       method: "POST",
     });
     expect(cron.status).toBe(201);
-    const { nextRunAt } = (await cron.json()) as { nextRunAt: string };
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, Date.parse(nextRunAt) - Date.now())));
-    await runDurableObjectAlarm((env as Env).CODING_AGENT.getByName(sessionId));
+    // The natural alarm runs the job. A manual runDurableObjectAlarm here
+    // raced it: both alarm() calls ran the one-shot job, and the second
+    // was queued behind the first, so two prompts completed.
     await vi.waitFor(async () => {
       const response = await fetchJson(`/session/${sessionId}/prompts`);
       const { prompts } = (await response.json()) as { prompts: Array<{ status: string }> };
       expect(prompts.map(({ status }) => status)).toEqual(["completed"]);
-    });
+    }, { interval: 100, timeout: 30000 });
+    // The one-shot job ran once and is gone.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const { prompts } = (await (await fetchJson(`/session/${sessionId}/prompts`)).json()) as { prompts: Array<{ status: string }> };
+    expect(prompts.map(({ status }) => status)).toEqual(["completed"]);
+    const { jobs } = (await (await fetchJson(`/session/${sessionId}/cron`)).json()) as { jobs: unknown[] };
+    expect(jobs).toEqual([]);
   });
 
   it("can fork a session with messages and files", async () => {
