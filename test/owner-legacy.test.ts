@@ -116,4 +116,18 @@ describe("a session is listed under its owner only", () => {
     expect(await storedOwner(id)).toBe(ALICE);
     expect(out).toContain('"isError":true');
   });
+
+  it("a UserControl refuses to list a session whose agent another user owns (409), whoever asks it", async () => {
+    const id = await aliceSession();
+    const uc = base.USER_CONTROL.get(base.USER_CONTROL.idFromName(MALLORY));
+    const r = await uc.fetch("https://user-control/sessions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-owner-email": MALLORY },
+      body: JSON.stringify({ id, ownerEmail: MALLORY, createdBy: MALLORY }),
+    });
+    expect(r.status).toBe(409);
+    expect((await ownerIndex(MALLORY)).map((s) => s.id)).not.toContain(id);
+    expect((await as(MALLORY, "GET", `/session/${id}/messages`)).status).not.toBe(200);
+    expect(await storedOwner(id)).toBe(ALICE);
+  });
 });
