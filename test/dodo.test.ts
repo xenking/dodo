@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { stripTokenExpiry } from "../src/coding-agent";
-import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, runDurableObjectAlarm, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import type { Env } from "../src/types";
 import { releaseMockSlowPrompt, resetMockAgentic } from "./helpers/agentic-mock";
@@ -530,6 +530,24 @@ describe("Dodo foundation", () => {
 
     const deleteResponse = await fetchJson(`/session/${sessionId}/cron/${created.id}`, { method: "DELETE" });
     expect(deleteResponse.status).toBe(200);
+  });
+
+  it("runs a scheduled prompt without a previous interactive prompt", async () => {
+    const sessionId = await createSession();
+    const cron = await fetchJson(`/session/${sessionId}/cron`, {
+      body: JSON.stringify({ delayInSeconds: 1, description: "First run", prompt: "Run a scheduled check", type: "delayed" }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    });
+    expect(cron.status).toBe(201);
+    const { nextRunAt } = (await cron.json()) as { nextRunAt: string };
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, Date.parse(nextRunAt) - Date.now())));
+    await runDurableObjectAlarm((env as Env).CODING_AGENT.getByName(sessionId));
+    await vi.waitFor(async () => {
+      const response = await fetchJson(`/session/${sessionId}/prompts`);
+      const { prompts } = (await response.json()) as { prompts: Array<{ status: string }> };
+      expect(prompts.map(({ status }) => status)).toEqual(["completed"]);
+    });
   });
 
   it("can fork a session with messages and files", async () => {

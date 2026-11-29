@@ -2838,6 +2838,9 @@ export class CodingAgent extends CodingAgentBase {
 
   private async handleCreateCron(request: Request): Promise<Response> {
     const body = cronCreateSchema.parse(await request.json());
+    const ownerEmail = request.headers.get("x-owner-email");
+    if (!ownerEmail) return Response.json({ error: "Session owner required" }, { status: 403 });
+    this.ensureMetadata(this.requireSessionId(request), ownerEmail);
     return Response.json(await this.createCronJob(body), { status: 201 });
   }
 

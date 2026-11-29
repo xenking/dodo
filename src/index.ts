@@ -2730,7 +2730,9 @@ app.delete("/session/:id/browser/live", async (c) => {
 app.post("/session/:id/cron", async (c) => {
   const denied = requirePermission(c, "write");
   if (denied) return denied;
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/cron");
+  const ownerEmail = c.get("sessionOwnerEmail");
+  if (!ownerEmail) return c.json({ error: "Session owner required" }, 403);
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/cron", undefined, ownerEmail);
 });
 
 app.delete("/session/:id/cron/:cronId", async (c) => {
