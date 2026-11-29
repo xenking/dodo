@@ -3785,7 +3785,7 @@ export class CodingAgent extends CodingAgentBase {
   private async handleAbort(expectedPromptId?: string): Promise<Response> {
     const r = await this.sessionLifecycle.abortActive(expectedPromptId);
     if (r.kind === "noop") {
-      return Response.json({ aborted: false });
+      return Response.json({ error: "No active prompt" }, { status: 409 });
     }
     return Response.json({ aborted: true, promptId: r.promptId });
   }
