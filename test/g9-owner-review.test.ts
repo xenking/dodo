@@ -457,7 +457,7 @@ describe("MCP (service token = platform admin)", () => {
     }
     expect(await storedOwner(id)).toBe(ALICE);
   });
-  it("admin MCP git_commit on alice's session: author is observed (not the admin's own identity?)", async () => {
+  it("admin MCP git_commit on alice's session is authored by the admin, as on HTTP", async () => {
     const id = await newSession({ bind: true });
     await as(ALICE, "POST", `/session/${id}/git/init`, { dir: "/repo" });
     await as(ALICE, "PUT", `/session/${id}/file?path=/repo/m.txt`, { content: "m" });
@@ -466,13 +466,16 @@ describe("MCP (service token = platform admin)", () => {
     console.log("MCP git_commit " + t.replace(/\s+/g, " ").slice(0, 200));
     const log = (await (await as(ALICE, "GET", `/session/${id}/git/log?dir=/repo&depth=1`)).json()) as { entries: Array<{ author?: { email?: string } }> };
     console.log("MCP_COMMIT_AUTHOR " + JSON.stringify(log.entries[0]?.author));
+    expect(log.entries[0]?.author?.email).toBe(ADMIN);
     expect(await storedOwner(id)).toBe(ALICE);
   });
-  it("admin MCP delete_session on alice's session: observed index state", async () => {
+  it("admin MCP delete_session on alice's session leaves her index", async () => {
     const id = await newSession({ bind: true });
     const t = await mcp("delete_session", { sessionId: id });
     console.log("MCP delete_session " + t.replace(/\s+/g, " ").slice(0, 200));
-    console.log("MCP_DELETE_ALICE_INDEX " + JSON.stringify((await ownerIndex(ALICE)).filter((s) => s.id === id)));
+    const left = (await ownerIndex(ALICE)).filter((s) => s.id === id);
+    console.log("MCP_DELETE_ALICE_INDEX " + JSON.stringify(left));
+    expect(left).toEqual([]);
   });
 });
 

@@ -152,13 +152,9 @@ async function agentFetch(env: Env, sessionId: string, path: string, init?: Requ
   const email = mcpUserEmail(env, userEmail);
   const headers = new Headers(init?.headers);
   headers.set("x-dodo-session-id", sessionId);
-  // Only the owner may bind the session owner (F-18). A grantee or a
-  // platform admin sends none, and the DO keeps its stored owner.
-  const owns = await getUserControlStub(env, email).fetch(
-    `https://user-control/sessions/${encodeURIComponent(sessionId)}/check`,
-    { headers: { "x-owner-email": email } },
-  );
-  if (owns.ok) headers.set("x-owner-email", email);
+  // The caller is the author, as on HTTP session routes. The owner is never
+  // sent: the agent stored it at creation.
+  headers.set("x-author-email", email);
   propagateMcpDepth(headers, depth);
 
   // Inject gateway config for message/prompt routes
@@ -169,7 +165,6 @@ async function agentFetch(env: Env, sessionId: string, path: string, init?: Requ
     headers.set("x-dodo-model", config.model ?? "");
     headers.set("x-dodo-opencode-base-url", config.opencodeBaseURL ?? "");
     headers.set("x-dodo-ai-base-url", config.aiGatewayBaseURL ?? "");
-    headers.set("x-author-email", email);
   }
 
   return agent.fetch(new Request(`https://coding-agent${path}`, { ...init, headers }));
@@ -425,14 +420,14 @@ function textResult(data: unknown): { content: Array<{ type: "text"; text: strin
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
 }
 
-async function jsonFetch(env: Env, fetcher: "user" | "shared" | "agent", path: string, opts?: { sessionId?: string; init?: RequestInit; depth?: number }): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: true }> {
+async function fetchToolResult(env: Env, fetcher: "user" | "shared" | "agent", path: string, opts?: { sessionId?: string; init?: RequestInit; depth?: number; callerEmail?: string }): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: true }> {
   let res: Response;
   if (fetcher === "user") {
     res = await userControlFetch(env, path, opts?.init);
   } else if (fetcher === "shared") {
     res = await sharedIndexFetch(env, path, opts?.init);
   } else {
-    res = await agentFetch(env, opts?.sessionId ?? "", path, opts?.init, opts?.depth ?? 0);
+    res = await agentFetch(env, opts?.sessionId ?? "", path, opts?.init, opts?.depth ?? 0, opts?.callerEmail);
   }
   const data = await res.json();
   if (!res.ok) {
@@ -656,6 +651,8 @@ function buildVerifyRunDeps(env: Env, ownerEmail: string, depth: number): Verify
 
 export function createDodoMcpServer(env: Env, userEmail: string, depth = 0): McpServer {
   const server = new McpServer({ name: "dodo", version: "0.4.0" });
+  // Session calls carry the MCP caller as the author, like HTTP session routes.
+  const jsonFetch: typeof fetchToolResult = (e, fetcher, path, opts) => fetchToolResult(e, fetcher, path, { ...opts, callerEmail: userEmail });
 
   // --- Session tools ---
 
@@ -698,11 +695,12 @@ export function createDodoMcpServer(env: Env, userEmail: string, depth = 0): Mcp
     // soft-delete. (audit finding H3)
     const access = await ensureSessionAccess(env, userEmail, sessionId, "admin");
     if (!access.ok) return access.result;
-    const result = await agentFetch(env, sessionId, "/", { method: "DELETE" }, depth);
-    // Soft-delete in UserControl (marks as deleted, auto-purges after 5 minutes)
-    await userControlFetch(env, `/sessions/${encodeURIComponent(sessionId)}/soft-delete`, { method: "POST" }, userEmail);
-    const data = await result.json();
-    return textResult({ ...data as object, sessionId, recoverable: true, recoverableUntil: new Date(Date.now() + 5 * 60 * 1000).toISOString() });
+    const result = await agentFetch(env, sessionId, "/", { method: "DELETE" }, depth, userEmail);
+    const data = (await result.json()) as { ownerEmail?: string };
+    // Soft-delete in the owner's index (marks as deleted, auto-purges after
+    // 5 minutes): the agent reports its stored owner, as on the HTTP route.
+    await userControlFetch(env, `/sessions/${encodeURIComponent(sessionId)}/soft-delete`, { method: "POST" }, data.ownerEmail || userEmail);
+    return textResult({ ...data, sessionId, recoverable: true, recoverableUntil: new Date(Date.now() + 5 * 60 * 1000).toISOString() });
   });
 
   server.tool("bulk_delete_sessions", "Delete all sessions whose title starts with a given prefix. Skips sessions with running prompts.", {
