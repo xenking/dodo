@@ -87,6 +87,7 @@ function makeLifecycle(overrides: {
   const { repo: prompts, rows: promptRows, queue: promptQueue } = fakePromptRepo(emit);
 
   let abortController: AbortController | null = null;
+  let configReads = 0;
   const uuidSeq = overrides.uuidSeq ? [...overrides.uuidSeq] : null;
 
   const lifecycle: SessionLifecycle = createSessionLifecycle({
@@ -103,7 +104,9 @@ function makeLifecycle(overrides: {
     setAbortController: (c) => {
       abortController = c;
     },
-    readAppConfig: async () => undefined,
+    readAppConfig: async () => {
+      configReads++;
+    },
     onPromptStart: overrides.onPromptStart,
     uuid: uuidSeq
       ? () => uuidSeq.shift() ?? `uuid-fallback-${Math.random()}`
@@ -123,6 +126,7 @@ function makeLifecycle(overrides: {
     promptFiber,
     promptRows,
     promptQueue,
+    configReads: () => configReads,
     setAbortController: (c: AbortController | null) => {
       abortController = c;
     },
@@ -142,6 +146,19 @@ describe("SessionLifecycle.start", () => {
     expect(h.spawned[0]?.opts?.maxRetries).toBe(3);
     expect(h.syncCalls).toEqual([{ status: "running", title: "Hello" }]);
     expect(h.events.filter((e) => e.type === "state")).toHaveLength(1);
+  });
+
+  it("begin then launch twice: one fiber, one config read, the prompt row keeps its fiber id", async () => {
+    const h = makeLifecycle({ uuidSeq: ["prompt-1"] });
+    const begun = h.lifecycle.begin({ source: "cron", content: "tick" });
+    expect(begun.kind).toBe("started");
+    if (begun.kind !== "started") return;
+    expect(h.spawned).toHaveLength(0);
+    expect(await h.lifecycle.launch(begun.prompt)).toBe("fib-1");
+    expect(await h.lifecycle.launch(begun.prompt)).toBe("fib-1");
+    expect(h.spawned).toHaveLength(1);
+    expect(h.configReads()).toBe(1);
+    expect(h.promptFiber.get("prompt-1")).toBe("fib-1");
   });
 
   it("user prompt: rejects empty content", async () => {

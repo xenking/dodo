@@ -15,13 +15,18 @@ type Agent = Record<string, any>;
 const ONE_SHOT: Occurrence = { id: "job-once", time: 1_800_000_000, type: "delayed" };
 const payload: Payload = { description: "occurrence", prompt: "occurrence" };
 
-/** Prompt statuses and queued rows once the session has gone idle (or after 8 s). */
-async function settled(id: string): Promise<{ prompts: string[]; queued: number }> {
+/**
+ * Prompt statuses, queued rows and the number of user turns in the transcript
+ * once the session has gone idle (or after 8 s). Two fibers for one prompt
+ * row show as two user turns.
+ */
+async function settled(id: string): Promise<{ prompts: string[]; queued: number; turns: number }> {
   const read = async () => {
     const list = (await prompts(id)).map((p) => p.status);
     const queued = await runInDurableObject(agentStub(id), async (_a, state) =>
       Number(Array.from(state.storage.sql.exec("SELECT COUNT(*) AS n FROM prompt_queue"))[0].n));
-    return { prompts: list, queued };
+    const messages = ((await (await as(ALICE, "GET", `/session/${id}/messages`)).json()) as { messages: Array<{ role: string }> }).messages;
+    return { prompts: list, queued, turns: messages.filter((m) => m.role === "user").length };
   };
   const deadline = Date.now() + 8000;
   let state = await read();
@@ -89,8 +94,8 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
         await x.runCronPrompt(payload, ONE_SHOT);
       });
       const after = await settled(id);
-      console.log(`STEP ${step} | prompts=${JSON.stringify(after.prompts)} queued=${after.queued}`);
-      expect(after).toEqual({ prompts: ["completed"], queued: 0 });
+      console.log(`STEP ${step} | prompts=${JSON.stringify(after.prompts)} queued=${after.queued} turns=${after.turns}`);
+      expect(after).toEqual({ prompts: ["completed"], queued: 0, turns: 1 });
     });
   }
 
@@ -103,7 +108,7 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
       expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
       await x.runCronPrompt(payload, ONE_SHOT);
     });
-    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0, turns: 1 });
   });
 
   it("five parallel deliveries of one occurrence: one prompt", async () => {
@@ -112,7 +117,7 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
       const x = a as Agent;
       await Promise.all(Array.from({ length: 5 }, () => x.runCronPrompt(payload, ONE_SHOT)));
     });
-    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0, turns: 1 });
   });
 
   it("the real alarm retries a callback whose title write failed: one prompt", async () => {
@@ -126,7 +131,7 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
     });
     expect((await as(ALICE, "POST", `/session/${id}/cron`, { type: "delayed", delayInSeconds: 1, description: "alarm", prompt: "alarm" })).status).toBe(201);
     await vi.waitFor(() => expect(callbacks).toBeGreaterThanOrEqual(2), { timeout: 20000, interval: 100 });
-    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0, turns: 1 });
   });
 
   it("the real alarm retries a callback whose config read failed after the start was recorded: one prompt", async () => {
@@ -143,7 +148,7 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
     });
     expect((await as(ALICE, "POST", `/session/${id}/cron`, { type: "delayed", delayInSeconds: 1, description: "alarm2", prompt: "alarm2" })).status).toBe(201);
     await vi.waitFor(() => expect(callbacks).toBeGreaterThanOrEqual(2), { timeout: 20000, interval: 100 });
-    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0, turns: 1 });
   });
 
   it("a one-shot job delivered again 30 days later does not run again", async () => {
@@ -151,7 +156,7 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
     await runInDurableObject(agentStub(id), async (a) => {
       await (a as Agent).runCronPrompt(payload, ONE_SHOT);
     });
-    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0, turns: 1 });
     const later = Date.now() + 30 * 24 * 60 * 60 * 1000;
     const spy = vi.spyOn(Date, "now").mockImplementation(() => later);
     try {
@@ -161,7 +166,7 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
     } finally {
       spy.mockRestore();
     }
-    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0, turns: 1 });
   });
 
   it("an edited payload on redelivery of the same job is suppressed", async () => {
@@ -171,7 +176,7 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
       await x.runCronPrompt(payload, ONE_SHOT);
       await x.runCronPrompt({ description: "edited", prompt: "edited" }, ONE_SHOT);
     });
-    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0, turns: 1 });
   });
 
   it("different one-shot jobs due at the same time both run", async () => {
@@ -183,7 +188,7 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
         x.runCronPrompt({ description: "b", prompt: "b" }, { id: "b", time: 1_800_000_000, type: "delayed" }),
       ]);
     });
-    expect(await settled(id)).toEqual({ prompts: ["completed", "completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed", "completed"], queued: 0, turns: 2 });
   });
 
   it("a recurring job runs each occurrence once, and an older occurrence delivered late does not run", async () => {
@@ -195,14 +200,14 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
       await x.runCronPrompt(payload, first);
       await x.runCronPrompt(payload, first);
     });
-    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed"], queued: 0, turns: 1 });
     await runInDurableObject(agentStub(id), async (a) => {
       const x = a as Agent;
       await x.runCronPrompt(payload, next);
       await x.runCronPrompt(payload, next);
       await x.runCronPrompt(payload, first);
     });
-    expect(await settled(id)).toEqual({ prompts: ["completed", "completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed", "completed"], queued: 0, turns: 2 });
   });
 
   it("a one-shot job due while another prompt runs is queued once, even when delivered twice", async () => {
@@ -213,6 +218,6 @@ describe("a scheduled occurrence starts exactly one prompt", () => {
       await x.runCronPrompt(payload, ONE_SHOT);
       await x.runCronPrompt(payload, ONE_SHOT);
     });
-    expect(await settled(id)).toEqual({ prompts: ["completed", "completed"], queued: 0 });
+    expect(await settled(id)).toEqual({ prompts: ["completed", "completed"], queued: 0, turns: 2 });
   });
 });
