@@ -13,15 +13,20 @@ import {
 
 /** In-memory FiberDriver that records spawns + lets tests trigger completion. */
 function fakeFiberDriver() {
-  const spawned: Array<{ method: string; payload: FiberPromptPayload; opts?: { maxRetries?: number }; fiberId: string }> = [];
+  const spawned: Array<{ method: string; payload: FiberPromptPayload; opts?: { maxRetries?: number; idempotencyKey?: string }; fiberId: string }> = [];
   const cancelled: string[] = [];
   const promptFiber = new Map<string, string>();
+  const byKey = new Map<string, string>();
   const driver: FiberDriver = {
     spawnFiber: (method, payload, opts) => {
+      const existing = opts?.idempotencyKey ? byKey.get(opts.idempotencyKey) : undefined;
+      if (existing) return existing;
       const fiberId = `fib-${spawned.length + 1}`;
       spawned.push({ method, payload: payload as FiberPromptPayload, opts, fiberId });
+      if (opts?.idempotencyKey) byKey.set(opts.idempotencyKey, fiberId);
       return fiberId;
     },
+    findFiber: (key) => byKey.get(key) ?? null,
     cancelFiber: (id) => {
       cancelled.push(id);
     },

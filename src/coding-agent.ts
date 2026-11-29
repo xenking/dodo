@@ -67,8 +67,6 @@ const CONFIG_REFRESH_PENDING = "config_refresh_pending";
 const OWNER_MODEL_KEY = "owner_default_model";
 /** Routes that run the model on the owner's config and bill: refused (409) on a session with no stored owner. */
 const OWNER_REQUIRED_PATHS = new Set(["/message", "/prompt", "/generate", "/edit-image"]);
-/** How long a scheduled occurrence's run key is kept (longer than any scheduler retry or alarm overlap). */
-const CRON_RUN_RETENTION_SECONDS = 7 * 24 * 60 * 60;
 /** While a person is needed, poke the browser this often (Browser Run idle keep_alive is 180 s). */
 const BROWSER_WARM_INTERVAL_SECONDS = 120;
 /** ~20 minutes of keeping the browser alive for a handoff. */
@@ -94,6 +92,7 @@ import {
 import {
   createSessionLifecycle,
   isPersonPrompt,
+  type BeginOutcome,
   type SessionLifecycle,
 } from "./session-lifecycle";
 import {
@@ -812,7 +811,8 @@ export class CodingAgent extends CodingAgentBase {
       goal: this.goalStore,
       fibers: {
         spawnFiber: (_method, payload, opts) =>
-          this.spawnPromptFiber(payload as FiberPromptPayload, { maxRetries: opts?.maxRetries ?? 0, attempt: 0 }),
+          this.spawnPromptFiber(payload as FiberPromptPayload, { maxRetries: opts?.maxRetries ?? 0, attempt: 0 }, null, opts?.idempotencyKey),
+        findFiber: async (key) => (await this.inspectFiberByKey(key))?.fiberId ?? null,
         cancelFiber: (id) => void this.cancelFiber(id, "Prompt aborted"),
         readPromptFiberId: (promptId) => this.readPromptFiberId(promptId),
         setPromptFiberId: (promptId, fiberId) => this.setPromptFiberId(promptId, fiberId),
@@ -2227,11 +2227,14 @@ export class CodingAgent extends CodingAgentBase {
       )
     `);
 
-    // One row per scheduled occurrence that started its prompt (runCronPrompt).
+    // One row per cron job: the latest occurrence runCronPrompt decided and
+    // what it decided. Written in the transaction that makes the decision.
     this.ctx.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS cron_runs (
-        run_key TEXT PRIMARY KEY,
-        created_at INTEGER NOT NULL
+      CREATE TABLE IF NOT EXISTS cron_occurrences (
+        job_id TEXT PRIMARY KEY,
+        occurrence_time INTEGER NOT NULL,
+        outcome TEXT NOT NULL,
+        prompt_id TEXT
       )
     `);
 
@@ -3152,37 +3155,69 @@ export class CodingAgent extends CodingAgentBase {
     });
   }
 
+  /**
+   * The schedule callback. Alarms are delivered at least once and the
+   * scheduler calls a callback that threw again, so one occurrence (job id +
+   * scheduled time) can arrive many times. The first delivery decides it
+   * (start, queue or skip) and records the decision in the same SQLite
+   * transaction as the decision's writes: a failure rolls both back, a crash
+   * keeps both or neither. A later delivery finds the record and only
+   * finishes a start that stopped before its fiber existed.
+   */
   async runCronPrompt(payload: { description: string; prompt: string }, schedule?: { id?: string; time?: number; type?: string }): Promise<void> {
     const oneOff = schedule?.type === "delayed" || schedule?.type === "scheduled";
-    // Run each scheduled occurrence once. The scheduler calls a callback that
-    // threw again (up to 3 attempts) and overlapping alarm() calls can deliver
-    // one job twice. The claim is synchronous, so a concurrent delivery sees
-    // it; it is released only when the prompt did not start.
-    const runKey = !schedule?.id ? null : oneOff ? schedule.id : schedule.time ? `${schedule.id}@${schedule.time}` : null;
-    if (runKey) {
-      const now = nowEpoch();
-      this.ctx.storage.sql.exec("DELETE FROM cron_runs WHERE created_at < ?", now - CRON_RUN_RETENTION_SECONDS);
-      const claimed = Array.from(this.ctx.storage.sql.exec("INSERT INTO cron_runs (run_key, created_at) VALUES (?, ?) ON CONFLICT(run_key) DO NOTHING RETURNING run_key", runKey, now)).length > 0;
-      if (!claimed) {
-        log("info", "cron: occurrence already ran", { runKey });
-        return;
-      }
-    }
-    // Pre-derive title from description when no title is set yet — cron
-    // is invoked from a schedule callback, not a user, so we want the
-    // schedule's description in the UI rather than a content-derived snippet.
-    if (!this.control.readTitle()) {
-      this.control.setTitle(payload.description);
-    }
     // A one-off job (delayed / at a date) that comes due while another prompt
     // runs is queued: skipping it would lose it for good. Recurring jobs
     // (cron / interval) still skip a busy tick so they don't pile up.
-    try {
-      await this.sessionLifecycle.start({ source: "cron", content: payload.prompt, ...(oneOff ? { onBusy: "queue" as const } : {}) });
-    } catch (error) {
-      if (runKey) this.ctx.storage.sql.exec("DELETE FROM cron_runs WHERE run_key = ?", runKey);
-      throw error;
+    const intent = { source: "cron" as const, content: payload.prompt, ...(oneOff ? { onBusy: "queue" as const } : {}) };
+    // Cron is invoked from a schedule callback, not a user: show the
+    // schedule's description as the title rather than a content snippet.
+    const begin = (): BeginOutcome => {
+      if (!this.control.readTitle()) this.control.setTitle(payload.description);
+      return this.sessionLifecycle.begin(intent);
+    };
+    if (!schedule?.id || schedule.time === undefined) {
+      const begun = begin();
+      if (begun.kind === "started") await this.sessionLifecycle.launch(begun.prompt);
+      return;
     }
+    const jobId = schedule.id;
+    const time = schedule.time;
+    type Prior = { occurrence_time: number; outcome: string; prompt_id: string | null };
+    const decided = this.ctx.storage.transactionSync((): { prior: Prior } | { begun: BeginOutcome } => {
+      const prior = Array.from(this.ctx.storage.sql.exec<Prior>(
+        "SELECT occurrence_time, outcome, prompt_id FROM cron_occurrences WHERE job_id = ?", jobId,
+      ))[0];
+      if (prior && prior.occurrence_time >= time) return { prior };
+      const begun = begin();
+      const promptId = begun.kind === "started" ? begun.prompt.promptId : begun.kind === "queued" ? begun.promptId : null;
+      this.ctx.storage.sql.exec(
+        "INSERT INTO cron_occurrences (job_id, occurrence_time, outcome, prompt_id) VALUES (?, ?, ?, ?) ON CONFLICT(job_id) DO UPDATE SET occurrence_time = excluded.occurrence_time, outcome = excluded.outcome, prompt_id = excluded.prompt_id",
+        jobId, time, begun.kind, promptId,
+      );
+      return { begun };
+    });
+    if ("begun" in decided) {
+      if (decided.begun.kind === "started") await this.sessionLifecycle.launch(decided.begun.prompt);
+      return;
+    }
+    const { prior } = decided;
+    if (prior.occurrence_time !== time || prior.outcome !== "started" || !prior.prompt_id) {
+      log("info", "cron: occurrence already decided", { jobId, time, decidedTime: prior.occurrence_time, outcome: prior.outcome });
+      return;
+    }
+    const promptId = prior.prompt_id;
+    const row = Array.from(this.ctx.storage.sql.exec<{ content: string; status: string; author_email: string | null }>(
+      "SELECT content, status, author_email FROM prompts WHERE id = ?", promptId,
+    ))[0];
+    if (!row || (row.status !== "queued" && row.status !== "running") || this.control.readActivePromptId() !== promptId) return;
+    const title = this.control.readTitle() ?? row.content;
+    await this.sessionLifecycle.launch({
+      promptId,
+      title,
+      source: "cron",
+      payload: { promptId, content: row.content, authorEmail: row.author_email ?? undefined, title },
+    });
   }
 
   private listCronJobs(): CronJobRecord[] {
@@ -3880,9 +3915,11 @@ export class CodingAgent extends CodingAgentBase {
     payload: FiberPromptPayload,
     retry: { maxRetries: number; attempt: number },
     resume?: PromptFiberSnapshot | null,
+    idempotencyKey?: string,
   ): Promise<string> {
     const r = await this.startFiber("runFiberPrompt", (ctx) => this.runFiberPrompt(payload, ctx, resume), {
       metadata: { promptId: payload.promptId, payload, ...retry },
+      ...(idempotencyKey ? { idempotencyKey } : {}),
     });
     return r.fiberId;
   }

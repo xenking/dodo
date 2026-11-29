@@ -172,6 +172,21 @@ export type StartOutcome =
   | { kind: "rejected"; reason: "busy" | "empty"; message: string }
   | { kind: "skipped"; reason: "busy" };
 
+/**
+ * A prompt that `begin` made active. `payload` is null for a synchronous
+ * source (no fiber); otherwise `launch` spawns its fiber.
+ */
+export interface BegunPrompt {
+  promptId: string;
+  title: string;
+  source: PromptSource;
+  payload: FiberPromptPayload | null;
+}
+
+export type BeginOutcome =
+  | { kind: "started"; prompt: BegunPrompt }
+  | Exclude<StartOutcome, { kind: "started" }>;
+
 export type FinishCause =
   | {
       kind: "completed";
@@ -195,7 +210,10 @@ export type AbortOutcome =
  * in-memory fake.
  */
 export interface FiberDriver {
-  spawnFiber(method: string, payload: unknown, opts?: { maxRetries?: number }): string | Promise<string>;
+  /** Spawning twice with one idempotencyKey starts one fiber; both calls return its id. */
+  spawnFiber(method: string, payload: unknown, opts?: { maxRetries?: number; idempotencyKey?: string }): string | Promise<string>;
+  /** The fiber spawned with this idempotencyKey, if any. */
+  findFiber(idempotencyKey: string): string | null | Promise<string | null>;
   cancelFiber(id: string): void;
   readPromptFiberId(promptId: string): string | null;
   setPromptFiberId(promptId: string, fiberId: string): void;
@@ -313,6 +331,18 @@ export interface SessionLifecycleDeps {
 
 export interface SessionLifecycle {
   start(intent: StartIntent): Promise<StartOutcome>;
+  /**
+   * The first half of `start`: the busy decision and its writes, with no
+   * await, so a caller can run it inside a storage transaction together
+   * with its own record of the decision. A "started" outcome needs `launch`.
+   */
+  begin(intent: StartIntent): BeginOutcome;
+  /**
+   * The second half of `start`. Safe to run again for the same prompt,
+   * after a failure or a crash: the prompt id is the fiber's idempotency
+   * key, so it never starts a second fiber. Returns the fiber id.
+   */
+  launch(prompt: BegunPrompt): Promise<string | null>;
   finish(promptId: string, cause: FinishCause): Promise<void>;
   abortActive(expectedPromptId?: string): Promise<AbortOutcome>;
   /** Read-only snapshot for SSE / HTTP responders. */
@@ -325,55 +355,7 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps): SessionLifec
   const uuid = deps.uuid ?? (() => crypto.randomUUID());
   const log = deps.log ?? (() => {});
 
-  /**
-   * Core "spawn a prompt" sequence used by every start path.
-   * Assumes the busy check has already been done.
-   */
-  async function spawnPrompt(
-    promptId: string,
-    intent: StartIntent,
-    policy: SourcePolicy,
-    title: string,
-  ): Promise<{ fiberId: string | null }> {
-    deps.control.beginPrompt(promptId, title);
-    deps.onPromptStart?.(promptId, intent.source, resolveAuthor(intent, policy) ?? null);
-    deps.prompts.insert({
-      promptId,
-      content: intent.content,
-      status: "queued",
-      source: resolveAuthor(intent, policy) ?? null,
-    });
-
-    if (policy.syncIndex) {
-      await deps.syncIndex({ status: "running", title }).catch(() => {});
-    }
-
-    if (policy.emitState) {
-      deps.emit({ data: deps.control.read(), type: "state" });
-    }
-
-    if (policy.synchronous) {
-      // image-gen and similar: caller runs the body inline and calls finish
-      // when done. No fiber spawned.
-      return { fiberId: null };
-    }
-
-    await deps.readAppConfig();
-    const payload: FiberPromptPayload = {
-      promptId,
-      content: intent.content,
-      authorEmail: resolveAuthor(intent, policy),
-      title,
-      images: intent.images,
-    };
-    const fiberId = await deps.fibers.spawnFiber("runFiberPrompt", payload, {
-      maxRetries: policy.maxRetries,
-    });
-    deps.fibers.setPromptFiberId(promptId, fiberId);
-    return { fiberId };
-  }
-
-  async function start(intent: StartIntent): Promise<StartOutcome> {
+  function begin(intent: StartIntent): BeginOutcome {
     if (!intent.content || !intent.content.trim()) {
       return { kind: "rejected", reason: "empty", message: "Empty prompt content" };
     }
@@ -404,7 +386,44 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps): SessionLifec
 
     const promptId = intent.queuedPromptId ?? uuid();
     const title = deriveTitle(intent.content, intent, current);
-    const { fiberId } = await spawnPrompt(promptId, intent, policy, title);
+    const author = resolveAuthor(intent, policy);
+    deps.control.beginPrompt(promptId, title);
+    deps.onPromptStart?.(promptId, intent.source, author ?? null);
+    deps.prompts.insert({ promptId, content: intent.content, status: "queued", source: author ?? null });
+    // image-gen and similar: the caller runs the body inline and calls
+    // finish when done. No fiber.
+    const payload: FiberPromptPayload | null = policy.synchronous
+      ? null
+      : { promptId, content: intent.content, authorEmail: author, title, images: intent.images };
+    return { kind: "started", prompt: { promptId, title, source: intent.source, payload } };
+  }
+
+  async function launch(prompt: BegunPrompt): Promise<string | null> {
+    const policy = SOURCE_POLICIES[prompt.source];
+    if (policy.syncIndex) {
+      await deps.syncIndex({ status: "running", title: prompt.title }).catch(() => {});
+    }
+    if (policy.emitState) {
+      deps.emit({ data: deps.control.read(), type: "state" });
+    }
+    if (!prompt.payload) return null;
+    let fiberId = await deps.fibers.findFiber(prompt.promptId);
+    if (!fiberId) {
+      await deps.readAppConfig();
+      fiberId = await deps.fibers.spawnFiber("runFiberPrompt", prompt.payload, {
+        maxRetries: policy.maxRetries,
+        idempotencyKey: prompt.promptId,
+      });
+    }
+    deps.fibers.setPromptFiberId(prompt.promptId, fiberId);
+    return fiberId;
+  }
+
+  async function start(intent: StartIntent): Promise<StartOutcome> {
+    const begun = begin(intent);
+    if (begun.kind !== "started") return begun;
+    const { promptId, title } = begun.prompt;
+    const fiberId = await launch(begun.prompt);
     return { kind: "started", promptId, fiberId, title };
   }
 
@@ -577,6 +596,8 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps): SessionLifec
 
   return {
     start,
+    begin,
+    launch,
     finish,
     abortActive,
     snapshot: () => deps.control.read(),
