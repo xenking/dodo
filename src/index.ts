@@ -59,6 +59,8 @@ function proxyRequest(url: string, request: Request, headers: Headers): Request 
 async function proxyToAgent(request: Request, env: Env, sessionId: string, path: string, extraHeaders?: HeadersInit, ownerEmail?: string): Promise<Response> {
   const agent = await getAgentByName(env.CODING_AGENT as never, sessionId);
   const headers = new Headers(request.headers);
+  headers.delete("x-owner-email");
+  headers.delete("x-dodo-owner-email");
   headers.set("x-dodo-session-id", sessionId);
 
   // Always propagate the owner email so the DO can reconcile identity drift
