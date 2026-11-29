@@ -42,6 +42,17 @@ app.use("*", async (c, next) => {
   return next();
 });
 
+// Identity headers only this Worker sets: drop any client copy on every
+// path. The session middleware below sets them from the authenticated
+// caller and the resolved session owner.
+const CALLER_IDENTITY_HEADERS = ["x-owner-email", "x-dodo-owner-email", "x-author-email"] as const;
+app.use("*", async (c, next) => {
+  const headers = new Headers(c.req.raw.headers);
+  for (const name of CALLER_IDENTITY_HEADERS) headers.delete(name);
+  c.req.raw = new Request(c.req.raw, { headers });
+  return next();
+});
+
 // ─── Helper functions ───
 
 function proxyRequest(url: string, request: Request, headers: Headers): Request {
@@ -59,14 +70,10 @@ function proxyRequest(url: string, request: Request, headers: Headers): Request 
 async function proxyToAgent(request: Request, env: Env, sessionId: string, path: string, extraHeaders?: HeadersInit, ownerEmail?: string): Promise<Response> {
   const agent = await getAgentByName(env.CODING_AGENT as never, sessionId);
   const headers = new Headers(request.headers);
-  headers.delete("x-owner-email");
-  headers.delete("x-dodo-owner-email");
   headers.set("x-dodo-session-id", sessionId);
 
-  // Always propagate the owner email so the DO can reconcile identity drift
-  // and clear stale OAuth MCPs when the calling user changes. Callers pass
-  // this explicitly (from the Access JWT) so we never rely on client-set
-  // headers for identity.
+  // Trusted owner only (the resolved session owner or an internal caller's
+  // stored owner). The DO binds it once and never replaces a stored owner.
   if (ownerEmail) {
     headers.set("x-owner-email", ownerEmail);
   }
@@ -173,7 +180,8 @@ async function resolveSessionPermission(
   if (ownerCheck.ok) return { permission: "admin", ownerEmail: email };
 
   // Platform admin gets admin
-  if (isAdmin(email, env)) return { permission: "admin", ownerEmail: email };
+  // The owner is not known here: the admin is not the owner.
+  if (isAdmin(email, env)) return { permission: "admin", ownerEmail: "" };
 
   // Check SharedIndex for granted permission (includes ownerEmail)
   const permRes = await proxyToSharedIndex(env, `/permissions/${encodeURIComponent(sessionId)}/${encodeURIComponent(email)}`);
@@ -524,14 +532,6 @@ app.use("*", async (c, next) => {
   // receive a consistent form.
   c.set("identity", { ...identity, email: canonicalEmail });
   c.set("userEmail", canonicalEmail);
-
-  // Inject owner email into the incoming request headers so proxyToAgent /
-  // proxyToUserControl forwarders can propagate it to DOs without every
-  // call site needing to thread it manually. The DO uses this to detect
-  // Access identity drift and clear stale OAuth MCP connections.
-  const mutable = new Headers(c.req.raw.headers);
-  mutable.set("x-owner-email", canonicalEmail);
-  c.req.raw = new Request(c.req.raw, { headers: mutable });
 
   return next();
 });
@@ -1366,7 +1366,7 @@ app.post("/api/tasks/batch-dispatch", async (c) => {
       await proxyToAgent(promptReq, c.env, sessionId, "/prompt", {
         ...agentGatewayHeaders(config),
         "x-author-email": email,
-        "x-owner-email": email,
+        "x-owner-email": effectiveOwner,
       });
 
       await proxyToUserControl(c.env, email, `/tasks/${encodeURIComponent(taskId)}`, {
@@ -1477,7 +1477,7 @@ app.post("/api/tasks/:id/dispatch", async (c) => {
   await proxyToAgent(promptReq, c.env, sessionId, "/prompt", {
     ...agentGatewayHeaders(config),
     "x-author-email": email,
-    "x-owner-email": email,
+    "x-owner-email": effectiveOwner,
   });
 
   // 5. Update task: set status to in_progress and link session
@@ -2262,6 +2262,22 @@ app.get("/session", async (c) => {
 
 // ─── Session ownership + permission middleware ───
 
+/**
+ * Put the session identity on the request every session route forwards.
+ * The caller is the author. The owner comes only from
+ * resolveSessionPermission (the caller's own UserControl entry, the owner's
+ * grant, or the signed share cookie), never from the caller, so a guest
+ * can't become the owner. An unknown owner (a platform admin on someone
+ * else's session) sends none: the DO keeps its stored owner.
+ */
+function setSessionIdentity(c: { req: { raw: Request }; get(key: "userEmail" | "sessionOwnerEmail"): string }): void {
+  const headers = new Headers(c.req.raw.headers);
+  headers.set("x-author-email", c.get("userEmail"));
+  const owner = c.get("sessionOwnerEmail");
+  if (owner) headers.set("x-owner-email", owner);
+  c.req.raw = new Request(c.req.raw, { headers });
+}
+
 app.use("/session/:id/*", async (c, next) => {
   const email = c.get("userEmail");
   const sessionId = c.req.param("id");
@@ -2271,6 +2287,7 @@ app.use("/session/:id/*", async (c, next) => {
   }
   c.set("sessionPermission", result.permission);
   c.set("sessionOwnerEmail", result.ownerEmail);
+  setSessionIdentity(c);
   return next();
 });
 
@@ -2285,14 +2302,14 @@ app.use("/session/:id", async (c, next) => {
   }
   c.set("sessionPermission", result.permission);
   c.set("sessionOwnerEmail", result.ownerEmail);
+  setSessionIdentity(c);
   return next();
 });
 
 app.get("/session/:id", async (c) => {
   const denied = requirePermission(c, "readonly");
   if (denied) return denied;
-  const ownerEmail = c.get("sessionOwnerEmail") || c.get("userEmail");
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/", { "x-owner-email": ownerEmail });
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/");
 });
 
 app.patch("/session/:id", async (c) => {
@@ -2312,9 +2329,12 @@ app.delete("/session/:id", async (c) => {
   const denied = requirePermission(c, "admin");
   if (denied) return denied;
   const sessionId = c.req.param("id");
-  const email = c.get("userEmail");
-  const result = await proxyToAgent(c.req.raw, c.env, sessionId, "/", { "x-owner-email": email });
-  await proxyToUserControl(c.env, email, `/sessions/${sessionId}`, { method: "DELETE" });
+  const result = await proxyToAgent(c.req.raw, c.env, sessionId, "/");
+  // The DO reports its stored owner, so a platform admin removes the
+  // session from the owner's index, not from its own.
+  const deleted = (await result.clone().json().catch(() => ({}))) as { ownerEmail?: string };
+  const owner = deleted.ownerEmail || c.get("sessionOwnerEmail") || c.get("userEmail");
+  await proxyToUserControl(c.env, owner, `/sessions/${sessionId}`, { method: "DELETE" });
   // Cascade: clean up shares and permissions for this session
   await proxyToSharedIndex(c.env, `/sessions/${encodeURIComponent(sessionId)}/cleanup`, { method: "DELETE" });
   return result;
@@ -2343,8 +2363,7 @@ app.post("/session/:id/debug/compact", adminGuard as never, async (c) => {
 app.get("/session/:id/mcp-status", async (c) => {
   const denied = requirePermission(c, "readonly");
   if (denied) return denied;
-  const ownerEmail = c.get("sessionOwnerEmail") || c.get("userEmail");
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/mcp-status", { "x-owner-email": ownerEmail });
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/mcp-status");
 });
 
 
@@ -2517,7 +2536,7 @@ app.post("/session/:id/git/init", async (c) => {
 app.post("/session/:id/git/clone", async (c) => {
   const denied = requirePermission(c, "write");
   if (denied) return denied;
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/git/clone", { "x-owner-email": c.get("userEmail") });
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/git/clone");
 });
 app.post("/session/:id/git/add", async (c) => {
   const denied = requirePermission(c, "write");
@@ -2527,7 +2546,7 @@ app.post("/session/:id/git/add", async (c) => {
 app.post("/session/:id/git/commit", async (c) => {
   const denied = requirePermission(c, "write");
   if (denied) return denied;
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/git/commit", { "x-owner-email": c.get("userEmail") });
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/git/commit");
 });
 app.post("/session/:id/git/branch", async (c) => {
   const denied = requirePermission(c, "write");
@@ -2542,12 +2561,12 @@ app.post("/session/:id/git/checkout", async (c) => {
 app.post("/session/:id/git/pull", async (c) => {
   const denied = requirePermission(c, "write");
   if (denied) return denied;
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/git/pull", { "x-owner-email": c.get("userEmail") });
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/git/pull");
 });
 app.post("/session/:id/git/push", async (c) => {
   const denied = requirePermission(c, "write");
   if (denied) return denied;
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/git/push", { "x-owner-email": c.get("userEmail") });
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/git/push");
 });
 app.post("/session/:id/git/remote", async (c) => {
   const denied = requirePermission(c, "write");
@@ -2579,11 +2598,7 @@ app.post("/session/:id/message", async (c) => {
   // Use the session owner's config for model/gateway so guests don't override it
   const ownerEmail = c.get("sessionOwnerEmail") || email;
   const config = await readConfig(c.env, ownerEmail);
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/message", {
-    ...agentGatewayHeaders(config),
-    "x-author-email": email,
-    "x-owner-email": ownerEmail,
-  });
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/message", agentGatewayHeaders(config));
 });
 
 app.post("/session/:id/prompt", async (c) => {
@@ -2598,8 +2613,6 @@ app.post("/session/:id/prompt", async (c) => {
   return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/prompt", {
     ...agentGatewayHeaders(config),
     "x-dodo-image-model": config.replicateImageModel ?? "",
-    "x-author-email": email,
-    "x-owner-email": ownerEmail,
   });
 });
 
@@ -2617,8 +2630,6 @@ app.post("/session/:id/generate", async (c) => {
   const config = await readConfig(c.env, ownerEmail);
   return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/generate", {
     "x-dodo-image-model": config.replicateImageModel ?? "",
-    "x-author-email": email,
-    "x-owner-email": ownerEmail,
   });
 });
 
@@ -2635,8 +2646,6 @@ app.post("/session/:id/edit-image", async (c) => {
   const config = await readConfig(c.env, ownerEmail);
   return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/edit-image", {
     "x-dodo-image-model": config.replicateImageModel ?? "",
-    "x-author-email": email,
-    "x-owner-email": ownerEmail,
   });
 });
 
@@ -2681,11 +2690,7 @@ app.post("/session/:id/abort", async (c) => {
 app.put("/session/:id/model-override", async (c) => {
   const denied = requirePermission(c, "write");
   if (denied) return denied;
-  const email = c.get("userEmail");
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/model-override", {
-    "x-author-email": email,
-    "x-owner-email": c.get("sessionOwnerEmail") || email,
-  });
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/model-override");
 });
 
 app.get("/session/:id/browser", async (c) => {
@@ -2693,8 +2698,7 @@ app.get("/session/:id/browser", async (c) => {
   if (denied) return denied;
   // Propagate the owner email so the DO can resolve the admin default for
   // sessions that never explicitly toggled browser_enabled.
-  const ownerEmail = c.get("sessionOwnerEmail") || c.get("userEmail");
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/browser", { "x-owner-email": ownerEmail });
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/browser");
 });
 
 app.put("/session/:id/browser", async (c) => {
@@ -2708,8 +2712,7 @@ app.put("/session/:id/browser", async (c) => {
       return c.json({ error: "Browser access not enabled for your account. Ask your admin to enable it." }, 403);
     }
   }
-  const ownerEmail = c.get("sessionOwnerEmail") || c.get("userEmail");
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/browser", { "x-owner-email": ownerEmail });
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/browser");
 });
 
 // Live View into the session's persistent browser (agents SDK Browser).
@@ -2944,19 +2947,19 @@ app.delete("/session/:id/skill-overrides/:skillName", async (c) => {
 app.get("/session/:id/goal", async (c) => {
   const denied = requirePermission(c, "readonly");
   if (denied) return denied;
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/goal", undefined, c.get("sessionOwnerEmail") || c.get("userEmail"));
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/goal");
 });
 
 app.put("/session/:id/goal", async (c) => {
   const denied = requirePermission(c, "write");
   if (denied) return denied;
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/goal", undefined, c.get("sessionOwnerEmail") || c.get("userEmail"));
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/goal");
 });
 
 app.delete("/session/:id/goal", async (c) => {
   const denied = requirePermission(c, "write");
   if (denied) return denied;
-  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/goal", undefined, c.get("sessionOwnerEmail") || c.get("userEmail"));
+  return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/goal");
 });
 
 // ─── Last-session preference memory (powers the pre-session picker) ───

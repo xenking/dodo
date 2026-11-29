@@ -254,15 +254,16 @@ export async function verifyRemoteBranch(input: {
 /**
  * Build the git commit author identity.
  *
- * Prefers an explicit `authorOverride` (typically the request's
- * `x-author-email` so guests on a shared session commit as themselves
- * rather than as the session owner). Falls back to the session config
- * when no override is supplied. (audit finding M10)
+ * Prefers an explicit `authorOverride` (a guest's own email, so guests on a
+ * shared session commit as themselves rather than as the session owner).
+ * Falls back to the session config when no override is supplied. (audit
+ * finding M10)
  */
 export function defaultAuthor(config: AppConfig, authorOverride?: string | null) {
   const trimmed = typeof authorOverride === "string" ? authorOverride.trim() : "";
+  if (trimmed) return { email: trimmed, name: trimmed };
   return {
-    email: trimmed || config.gitAuthorEmail,
+    email: config.gitAuthorEmail,
     name: config.gitAuthorName,
   };
 }

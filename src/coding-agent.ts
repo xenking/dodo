@@ -1451,10 +1451,8 @@ export class CodingAgent extends CodingAgentBase {
 
   async onRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    // Normalise the incoming owner email and reconcile if it's drifted from
-    // the stored owner_email metadata. This runs for every HTTP request into
-    // the DO (sessions *and* the per-user OAuth hub) so Access identity drift
-    // is caught before any MCP call.
+    // Bind the owner from the first trusted x-owner-email. A stored owner is
+    // never replaced by a request: handlers below read only the stored owner.
     const incomingEmail = (request.headers.get("x-owner-email") ?? request.headers.get("x-dodo-owner-email") ?? "")
       .trim()
       .toLowerCase();
@@ -1481,14 +1479,11 @@ export class CodingAgent extends CodingAgentBase {
       }
 
       if (request.method === "DELETE" && url.pathname === "/") {
-        const ownerEmail = request.headers.get("x-owner-email");
-        if (ownerEmail && !this.readMetadata("owner_email")) {
-          this.writeMetadata("owner_email", ownerEmail);
-        }
+        const ownerEmail = this.readMetadata("owner_email") ?? undefined;
         const sid = this.sessionId();
         await this.syncSessionIndex({ status: "deleted" });
         await this.destroyStorage();
-        return Response.json({ deleted: true, sessionId: sid });
+        return Response.json({ deleted: true, sessionId: sid, ownerEmail });
       }
 
       // MCP connection status — surfaces per-config connect/listTools results
@@ -2467,7 +2462,7 @@ export class CodingAgent extends CodingAgentBase {
 
   private async handleExecute(request: Request): Promise<Response> {
     const body = executeCodeSchema.parse(await request.json());
-    const ownerEmail = request.headers.get("x-owner-email") ?? this.readMetadata("owner_email") ?? undefined;
+    const ownerEmail = this.readMetadata("owner_email") ?? undefined;
     this.ensureMetadata(this.requireSessionId(request), ownerEmail);
 
     if (!this.env.LOADER) {
@@ -2499,7 +2494,7 @@ export class CodingAgent extends CodingAgentBase {
     const body = gitCloneSchema.parse(await request.json());
     const git = createWorkspaceGit(this.computerFs);
     const dir = body.dir ? normalizePath(body.dir) : undefined;
-    const ownerEmail = request.headers.get("x-owner-email") ?? this.readMetadata("owner_email") ?? undefined;
+    const ownerEmail = this.readMetadata("owner_email") ?? undefined;
     const token = await resolveRemoteToken({ dir, env: this.env, git, url: body.url, ownerEmail });
     // depth 0 = full history (pass undefined to isomorphic-git), undefined = shallow default of 1
     const cloneDepth = body.depth === 0 ? undefined : (body.depth ?? 1);
@@ -2530,10 +2525,6 @@ export class CodingAgent extends CodingAgentBase {
 
   private async handleGitCommit(request: Request): Promise<Response> {
     const body = gitCommitSchema.parse(await request.json());
-    const ownerEmail = request.headers.get("x-owner-email");
-    if (ownerEmail && !this.readMetadata("owner_email")) {
-      this.writeMetadata("owner_email", ownerEmail);
-    }
     const git = createWorkspaceGit(this.computerFs);
     try {
       const dir = body.dir ? normalizePath(body.dir) : undefined;
@@ -2542,12 +2533,13 @@ export class CodingAgent extends CodingAgentBase {
         return Response.json({ error: "Nothing to commit. Make sure you edited files and staged them before committing." }, { status: 400 });
       }
       const config = await this.readAppConfig();
-      // Use x-author-email when present so guest commits land under the
-      // committing human's identity, not the session owner's. The header
-      // is set server-side from the authenticated email — clients can't
-      // spoof it. (audit finding M10)
-      const authorEmail = request.headers.get("x-author-email");
-      const result = await git.commit({ author: defaultAuthor(config, authorEmail), dir, message: body.message });
+      // A guest commits as itself (audit finding M10). The owner keeps the
+      // configured git identity. The Worker sets x-author-email from the
+      // authenticated caller and drops any client copy.
+      const authorEmail = request.headers.get("x-author-email")?.trim().toLowerCase();
+      const owner = this.readMetadata("owner_email")?.trim().toLowerCase();
+      const guestAuthor = authorEmail && authorEmail !== owner ? authorEmail : null;
+      const result = await git.commit({ author: defaultAuthor(config, guestAuthor), dir, message: body.message });
       return Response.json(result);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -2629,7 +2621,7 @@ export class CodingAgent extends CodingAgentBase {
     const body = z.object({ dir: z.string().optional(), ref: z.string().optional(), remote: z.string().optional() }).strict().parse(await request.json());
     const git = createWorkspaceGit(this.computerFs);
     const dir = body.dir ? normalizePath(body.dir) : undefined;
-    const ownerEmail = request.headers.get("x-owner-email") ?? this.readMetadata("owner_email") ?? undefined;
+    const ownerEmail = this.readMetadata("owner_email") ?? undefined;
     const token = await resolveRemoteToken({ dir, env: this.env, git, remote: body.remote, ownerEmail });
     const config = await this.readAppConfig();
     return Response.json(await git.pull({ author: defaultAuthor(config), dir, ref: body.ref, remote: body.remote, token }));
@@ -2639,7 +2631,7 @@ export class CodingAgent extends CodingAgentBase {
     const body = z.object({ dir: z.string().optional(), force: z.boolean().optional(), ref: z.string().optional(), remote: z.string().optional(), baseRef: z.string().optional(), expectedFiles: z.array(z.string()).optional() }).strict().parse(await request.json());
     const git = createWorkspaceGit(this.computerFs);
     const dir = body.dir ? normalizePath(body.dir) : undefined;
-    const ownerEmail = request.headers.get("x-owner-email") ?? this.readMetadata("owner_email") ?? undefined;
+    const ownerEmail = this.readMetadata("owner_email") ?? undefined;
     try {
       const token = await resolveRemoteToken({ dir, env: this.env, git, remote: body.remote, ownerEmail });
       const result = await git.push({ dir, force: body.force, ref: body.ref, remote: body.remote, token });
@@ -2697,7 +2689,7 @@ export class CodingAgent extends CodingAgentBase {
     const body = z.object({ dir: z.string().optional(), ref: z.string().min(1), remote: z.string().optional(), baseRef: z.string().optional(), expectedFiles: z.array(z.string()).optional() }).strict().parse(await request.json());
     const git = createWorkspaceGit(this.computerFs);
     const dir = body.dir ? normalizePath(body.dir) : undefined;
-    const ownerEmail = request.headers.get("x-owner-email") ?? this.readMetadata("owner_email") ?? undefined;
+    const ownerEmail = this.readMetadata("owner_email") ?? undefined;
     const verification = await verifyRemoteBranch({
       baseRef: body.baseRef,
       dir,
@@ -2748,7 +2740,7 @@ export class CodingAgent extends CodingAgentBase {
     const git = createWorkspaceGit(this.computerFs);
     const dir = body.dir ? normalizePath(body.dir) : undefined;
     const remoteName = body.remoteName ?? "github";
-    const ownerEmail = request.headers.get("x-owner-email") ?? this.readMetadata("owner_email") ?? undefined;
+    const ownerEmail = this.readMetadata("owner_email") ?? undefined;
 
     // Ensure the workspace is a git repo. If `flushTurnToArtifacts` already
     // ran this turn, it is. Otherwise initialise it, mirroring the auto-init
@@ -2838,7 +2830,7 @@ export class CodingAgent extends CodingAgentBase {
 
   private async handleCreateCron(request: Request): Promise<Response> {
     const body = cronCreateSchema.parse(await request.json());
-    const ownerEmail = request.headers.get("x-owner-email");
+    const ownerEmail = this.readMetadata("owner_email");
     if (!ownerEmail) return Response.json({ error: "Session owner required" }, { status: 403 });
     this.ensureMetadata(this.requireSessionId(request), ownerEmail);
     return Response.json(await this.createCronJob(body), { status: 201 });
@@ -3248,7 +3240,7 @@ export class CodingAgent extends CodingAgentBase {
   }
 
   private async handleImportSnapshot(request: Request): Promise<Response> {
-    const ownerEmail = request.headers.get("x-owner-email");
+    const ownerEmail = this.readMetadata("owner_email");
     this.ensureMetadata(this.requireSessionId(request), ownerEmail);
     const url = new URL(request.url);
     let snapshotInput: unknown;
@@ -3325,7 +3317,7 @@ export class CodingAgent extends CodingAgentBase {
     const input = sendMessageSchema.parse(await request.json());
     const sessionId = this.requireSessionId(request);
     const authorEmail = request.headers.get("x-author-email");
-    const ownerEmail = request.headers.get("x-owner-email");
+    const ownerEmail = this.readMetadata("owner_email");
     this.mcpDepth = parseInt(request.headers.get("x-dodo-mcp-depth") ?? "0", 10) || 0;
     this.ensureMetadata(sessionId, ownerEmail);
     const overrideDenied = this.applyModelOverride(input, authorEmail);
@@ -3489,7 +3481,7 @@ export class CodingAgent extends CodingAgentBase {
   private async handlePromptOnce(request: Request, input: z.infer<typeof sendMessageSchema>): Promise<Response> {
     const sessionId = this.requireSessionId(request);
     const authorEmail = request.headers.get("x-author-email");
-    const ownerEmail = request.headers.get("x-owner-email");
+    const ownerEmail = this.readMetadata("owner_email");
     this.mcpDepth = parseInt(request.headers.get("x-dodo-mcp-depth") ?? "0", 10) || 0;
     this.ensureMetadata(sessionId, ownerEmail);
     const overrideDenied = this.applyModelOverride(input, authorEmail);
@@ -3545,7 +3537,7 @@ export class CodingAgent extends CodingAgentBase {
     const input = generateImageSchema.parse(await request.json());
     const sessionId = this.requireSessionId(request);
     const authorEmail = request.headers.get("x-author-email");
-    const ownerEmail = request.headers.get("x-owner-email");
+    const ownerEmail = this.readMetadata("owner_email");
     this.ensureMetadata(sessionId, ownerEmail);
     this.ensureThinkConfig(request);
     return this.runImageGeneration({
@@ -3562,7 +3554,7 @@ export class CodingAgent extends CodingAgentBase {
     const input = editImageSchema.parse(await request.json());
     const sessionId = this.requireSessionId(request);
     const authorEmail = request.headers.get("x-author-email");
-    const ownerEmail = request.headers.get("x-owner-email");
+    const ownerEmail = this.readMetadata("owner_email");
     this.ensureMetadata(sessionId, ownerEmail);
     this.ensureThinkConfig(request);
     return this.runImageGeneration({
@@ -5854,8 +5846,8 @@ export class CodingAgent extends CodingAgentBase {
   }
 
   /**
-   * Compare incoming Access email against stored owner_email metadata.
-   * On drift, clear MCPs, update the stored email, and reconnect.
+   * Bind the session owner from a trusted x-owner-email when none is stored.
+   * A stored owner is never replaced.
    */
   async reconcileOwnerIdentity(incomingEmail: string | null | undefined): Promise<void> {
     if (!incomingEmail) return;
@@ -5863,8 +5855,14 @@ export class CodingAgent extends CodingAgentBase {
     if (!normalisedIncoming) return;
     const stored = this.readMetadata("owner_email");
     const normalisedStored = stored ? stored.trim().toLowerCase() : null;
-    if (normalisedStored && normalisedStored === normalisedIncoming) return;
-    log("info", "owner identity drift", { storedEmail: stored ?? null, incomingEmail: normalisedIncoming });
+    if (normalisedStored === normalisedIncoming) return;
+    if (normalisedStored) {
+      // The stored owner is the only source of truth. A different value
+      // means a caller passed someone else (F-18): ignore it.
+      log("warn", "owner header ignored", { storedEmail: stored, incomingEmail: normalisedIncoming });
+      return;
+    }
+    log("info", "owner bound", { incomingEmail: normalisedIncoming });
     await this.clearAllMcpConnections();
     this.writeMetadata("owner_email", normalisedIncoming);
     // clearAllMcpConnections() already zeroes mcpConnectedAt /
@@ -6731,7 +6729,7 @@ export class CodingAgent extends CodingAgentBase {
   private async handleModelOverride(request: Request): Promise<Response> {
     const parsed = modelOverrideBodySchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return Response.json({ error: parsed.error.issues[0]?.message ?? "Invalid body" }, { status: 400 });
-    this.ensureMetadata(this.requireSessionId(request), request.headers.get("x-owner-email"));
+    this.ensureMetadata(this.requireSessionId(request), this.readMetadata("owner_email"));
     const denied = this.applyModelOverride(parsed.data, request.headers.get("x-author-email"));
     if (denied) return denied;
     // Idle: rebuild the session config now, so the details, /debug/compaction

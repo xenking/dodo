@@ -152,7 +152,13 @@ async function agentFetch(env: Env, sessionId: string, path: string, init?: Requ
   const email = mcpUserEmail(env, userEmail);
   const headers = new Headers(init?.headers);
   headers.set("x-dodo-session-id", sessionId);
-  headers.set("x-owner-email", email);
+  // Only the owner may bind the session owner (F-18). A grantee or a
+  // platform admin sends none, and the DO keeps its stored owner.
+  const owns = await getUserControlStub(env, email).fetch(
+    `https://user-control/sessions/${encodeURIComponent(sessionId)}/check`,
+    { headers: { "x-owner-email": email } },
+  );
+  if (owns.ok) headers.set("x-owner-email", email);
   propagateMcpDepth(headers, depth);
 
   // Inject gateway config for message/prompt routes

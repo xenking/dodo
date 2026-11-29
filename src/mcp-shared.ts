@@ -63,7 +63,7 @@ export function registerChatReplyTool(server: McpServer, env: Env, userEmail: st
       const agent = await getAgentByName(env.CODING_AGENT as never, sessionId);
       const flagRes = await (agent as unknown as { fetch: (req: Request) => Promise<Response> }).fetch(
         new Request("https://coding-agent/chat-monitor-flag", {
-          headers: { "x-dodo-session-id": sessionId, "x-owner-email": userEmail },
+          headers: { "x-dodo-session-id": sessionId },
         }),
       );
       if (!flagRes.ok) {
